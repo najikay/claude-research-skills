@@ -6,6 +6,7 @@
 - **Never a false `not_found`.** "Not found" is said only when OpenAlex's broad index answered; if only Crossref or arXiv could be asked, the verdict is `unchecked` and says why.
 - **No hanging.** A rate-limited answer that asks for a long wait is reported at once; only a pause of 2 s or less is retried. arXiv's title search is skipped when its shared queue is longer than 8 s.
 - **Answers are cached** for 12 hours. `search_works` asks Crossref first.
+- Hosted service: **handshakes are no longer refused.** The 120-a-minute ceiling counted every message, and session handshakes alone (initialize, tools/list) arrive at about 260 a minute, so over half of all requests were answered "busy". That ceiling now applies to tool calls only; all messages together have a ceiling of 3,000 a minute.
 - Hosted service: the daily ceiling is 6,000 tool calls (was 3,000); `/health` also shows today's OpenAlex searches.
 
 ## 0.4.2 — 2026-10-13

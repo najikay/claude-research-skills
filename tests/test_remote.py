@@ -256,8 +256,13 @@ def test_global_and_daily_ceilings(served):
     codes = [post(served, {"jsonrpc": "2.0", "id": i, "method": "ping"}, headers={"X-Forwarded-For": f"10.0.0.{i}"})[0] for i in range(3)]
     assert codes == [200, 200, 429]  # three different callers share one ceiling
     remote.Handler.everyone = remote.RateLimit()
-    remote.Handler.daily = remote.DailyCap(1)
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_works", "arguments": {"query": "x"}}}
+    # tool calls have their own tight ceiling; handshakes are not held back by it
+    remote.Handler.tool_rate = remote.RateLimit(per_minute=60, burst=1)
+    assert [post(served, call)[0] for _ in range(2)] == [200, 429]
+    assert post(served, {"jsonrpc": "2.0", "id": 9, "method": "tools/list"})[0] == 200
+    remote.Handler.tool_rate = remote.RateLimit()
+    remote.Handler.daily = remote.DailyCap(1)
     assert post(served, call)[0] == 200
     status, headers, out = post(served, call)
     assert status == 429 and headers["Retry-After"] == "3600" and "daily limit" in out["error"]["message"]

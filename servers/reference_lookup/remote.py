@@ -28,16 +28,21 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server as checker
 
 MAX_BODY = 512 * 1024  # a BibTeX file of 60 entries is far under this
-RATE_PER_MINUTE = 60  # JSON-RPC messages per client address; tools/call is what costs
-BURST = 20
+RATE_PER_MINUTE = 240  # JSON-RPC messages per client address (many users can share one address behind a proxy)
+BURST = 80
 MAX_BATCH = 10  # JSON-RPC messages per POST; each costs a token
 MAX_BUCKETS = 10_000  # client addresses remembered by the rate limiter
 TIMEOUT_S = 30  # a client that stops sending mid-request is dropped after this
 # Hard ceilings for the whole service, whoever is calling: the host bill is a fixed machine price plus
 # traffic, and OpenAlex and arXiv are shared public services. Past the ceiling the server answers
 # with a plain refusal and does no work. Both are overridable through the environment.
-GLOBAL_PER_MINUTE = int(os.environ.get("CHECKER_GLOBAL_PER_MINUTE", "120"))
-GLOBAL_BURST = int(os.environ.get("CHECKER_GLOBAL_BURST", "60"))
+# Handshakes (initialize, tools/list, ping) do no outside work and arrive in hundreds a minute, one set
+# per Claude session that loads the plugin, so their ceiling is high; tool calls, which do ask the
+# public services, keep a tight ceiling of their own.
+GLOBAL_PER_MINUTE = int(os.environ.get("CHECKER_GLOBAL_PER_MINUTE", "3000"))
+GLOBAL_BURST = int(os.environ.get("CHECKER_GLOBAL_BURST", "1000"))
+TOOLS_PER_MINUTE = int(os.environ.get("CHECKER_TOOLS_PER_MINUTE", "120"))
+TOOLS_BURST = int(os.environ.get("CHECKER_TOOLS_BURST", "60"))
 DAILY_TOOL_CALLS = int(os.environ.get("CHECKER_DAILY_TOOL_CALLS", "6000"))
 KNOWN_METHODS = {"initialize", "ping", "tools/list", "tools/call", "notifications/initialized", "notifications/cancelled"}
 JSON = "application/json"
@@ -124,6 +129,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     limiter = RateLimit()
     everyone = RateLimit(per_minute=GLOBAL_PER_MINUTE, burst=GLOBAL_BURST)
+    tool_rate = RateLimit(per_minute=TOOLS_PER_MINUTE, burst=TOOLS_BURST)
     daily = DailyCap(DAILY_TOOL_CALLS)
 
     def log_message(
@@ -219,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(429, "30", "the checker is busy; wait half a minute and try again")
             return
         calls = _tool_calls(body)
+        if calls and not self.tool_rate.allow("all", cost=calls):
+            self.refuse(429, "30", "the checker is busy; wait half a minute and try again")
+            return
         if calls and not self.daily.take(calls):
             self.refuse(429, "3600", "the checker's daily limit is reached; references can still be checked by web search, or try again tomorrow")
             return
