@@ -3,15 +3,47 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  pytest:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.10", "3.12"]
+  skills:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "${{ matrix.python }}" }
-      - run: pip install -r requirements-dev.txt
-      - run: python -m pytest -q
+        with: { python-version: "3.12" }
+      - name: Every skill has valid frontmatter and ends on a next step
+        shell: python
+        run: |
+          # A description with an unquoted ": " is a YAML error: Claude Code then loads the skill with
+          # every field dropped. Accept a double-quoted value (valid JSON) or a plain one free of the
+          # sequences that end a plain scalar.
+          import json, re
+          from pathlib import Path
+
+          def value(raw, where):
+              if raw.startswith('"'):
+                  return json.loads(raw)
+              assert ": " not in raw and " #" not in raw and "\t#" not in raw, f"{where}: quote this value, it contains ': ' or ' #'"
+              assert raw and not raw.endswith(":") and raw[:1] not in "[]{}&*!|>'%@`,#-?:", f"{where}: quote this value"
+              return raw
+
+          files = sorted(Path("skills").glob("*/SKILL.md"))
+          assert len(files) >= 7, "a skill is missing"
+          for f in files:
+              text = f.read_text(encoding="utf-8")
+              assert text.startswith("---\n"), f"{f}: no frontmatter"
+              _, block, body = text.split("---\n", 2)
+              fm = {}
+              for line in block.splitlines():
+                  m = re.match(r"^([A-Za-z_-]+): (.*)$", line)
+                  assert m, f"{f}: frontmatter line is not 'key: value': {line!r}"
+                  fm[m.group(1)] = m.group(2)
+              assert set(fm) == {"name", "description"}, f
+              assert value(fm["name"], str(f)) == f.parent.name, f
+              desc = value(fm["description"], str(f))
+              assert 40 <= len(desc) <= 500, f"{f}: description is {len(desc)} characters"
+              assert "Use when" in desc and "Not for" in desc, f"{f}: say when the skill applies and when it does not"
+              assert "**Next:**" in body, f"{f}: no Next: line for the end of the reply"
+          print(f"{len(files)} skills ok")
+
+          cfg = json.loads(Path(".mcp.json").read_text())
+          for name, server in cfg["mcpServers"].items():
+              assert server.get("type") == "http" and "command" not in server, f"{name}: only servers at a public URL"
