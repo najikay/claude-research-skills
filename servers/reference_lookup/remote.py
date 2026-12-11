@@ -183,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
             self.close_connection = True  # a body on a GET is never read: it must not become the next request
         if self.path in ("/health", "/healthz"):
-            self.send_json(200, {"ok": True, "name": checker.INFO["name"], "version": checker.INFO["version"], "tool_calls_today": self.daily.used(), "daily_limit": DAILY_TOOL_CALLS})
+            self.send_json(200, {"ok": True, "name": checker.INFO["name"], "version": checker.INFO["version"], "tool_calls_today": self.daily.used(), "daily_limit": DAILY_TOOL_CALLS, "outside_services": checker.service_stats()["services"]})
         elif self.path in ("/", "/mcp"):
             self.send_json(405 if self.path == "/mcp" else 200, {
                 "name": "Research Desk reference checker",

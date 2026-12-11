@@ -97,7 +97,7 @@ def fake(monkeypatch):
             return 200, json.dumps(works["W3"])
         if "doi.org/10.9999/dead" in url:
             return 404, ""
-        if "doi.org/10.9999/down" in url:
+        if "10.9999/down" in url:
             return 503, ""
         if url.endswith("/W3"):
             return 200, json.dumps(works["W3"])
@@ -115,7 +115,7 @@ def fake(monkeypatch):
             return 200, crossref()
         if url == rl.OPENAIRE:
             return 200, json.dumps({"header": {"numFound": 0}, "results": []})
-        if url == rl.S2_MATCH:
+        if url.startswith(rl.S2) or url.startswith(rl.CROSSREF + "/"):  # no such title; Crossref has none of the test DOIs
             return 404, ""
         f = params.get("filter", "")
         if f.startswith("openalex:"):
@@ -149,7 +149,7 @@ def test_verify_picks_the_agreeing_record_and_explains_mismatches(fake):
     v = rl.verify_reference({"doi": "https://doi.org/10.1109/CVPR.2016.90", "title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
     assert v["status"] == "verified" and v["by"] == "doi" and v["matched_doi"] == "10.1109/cvpr.2016.90"
     v = rl.verify_reference({"doi": "10.9999/dead", "title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
-    assert v["status"] == "partial" and v["by"] == "crossref-title" and "unknown to OpenAlex" in v["notes"][0]  # a dead DOI is a note, not proof
+    assert v["status"] == "partial" and v["by"] == "crossref-title" and "unknown to OpenAlex and Crossref" in v["notes"][0]  # a dead DOI is a note, not proof
     v = rl.verify_reference({"doi": "10.9999/down"})
     assert v["status"] == "unchecked" and "HTTP 503" in v["problems"][0]
     v = rl.verify_reference({"arxiv": "arXiv:2007.11898v2", "title": "ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual–Inertial, and Multimap SLAM", "authors": ["Carlos Campos"], "year": 2021})
@@ -181,7 +181,7 @@ def test_bibtex_parsing_and_batch_verdicts(fake):
 def test_lookup_search_and_neighbours(fake):
     r = rl.lookup_reference("https://doi.org/10.1109/CVPR.2016.90")
     assert r["found"] and r["title"].startswith("Deep Residual") and r["authors"][0] == "Kaiming He" and r["venue"] == "J"
-    assert rl.lookup_reference("10.9999/dead") == {"found": False, "ident": "10.9999/dead", "problem": "OpenAlex has no such work"}
+    assert rl.lookup_reference("10.9999/dead") == {"found": False, "ident": "10.9999/dead", "problem": "OpenAlex and Crossref have no such work"}
     a = rl.lookup_reference("2007.11898")
     assert a["found"] and a["venue"] == "arXiv" and a["arxiv"] == "2007.11898v2"
     assert not rl.lookup_reference("hello")["found"]
@@ -301,7 +301,7 @@ def test_arxiv_by_title_is_the_last_resort(fake):
     """A paper OpenAlex does not list under its title is still found on arXiv by title."""
     v = rl.verify_reference({"title": "ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial and Multi-Map SLAM", "authors": ["Carlos Campos"], "year": 2020})
     assert v["status"] == "verified" and v["by"] == "arxiv-title" and v["matched_year"] == 2020
-    assert [c[0] for c in fake] == [rl.CROSSREF, rl.ARXIV]  # Crossref, then arXiv; never an OpenAlex search
+    assert [c[0] for c in fake] == [rl.CROSSREF, rl.OPENAIRE, rl.ARXIV]  # the fast indexes first, then arXiv; never an OpenAlex search
     assert fake[-1][1]["search_query"].startswith('ti:"ORB-SLAM3')
 
 
@@ -333,7 +333,7 @@ def test_a_tight_budget_skips_the_arxiv_title_search(monkeypatch):
     rl.verify_reference({"title": "Nothing Here", "year": 2020}, budget_s=5)
     assert seen == [rl.CROSSREF, rl.OPENAIRE]  # no arXiv title search on a tight budget
     rl.verify_reference({"title": "Nothing Here", "year": 2020})
-    assert seen[2:] == [rl.CROSSREF, rl.ARXIV, rl.OPENAIRE]
+    assert seen[2:] == [rl.CROSSREF, rl.OPENAIRE, rl.ARXIV]
 
 
 def test_arxiv_pacing_spreads_concurrent_callers(monkeypatch):
@@ -472,3 +472,87 @@ def test_crossref_records_are_read_and_a_found_paper_needs_one_call(fake):
     assert v["status"] == "verified" and v["by"] == "crossref-title" and v["matched_doi"] == "10.1109/cvpr.2016.90"
     assert [u for u, _ in fake] == [rl.CROSSREF]
     assert "He 2016" in fake[0][1]["query.bibliographic"] or "he 2016" in fake[0][1]["query.bibliographic"]
+
+
+def test_a_doi_openalex_cannot_answer_is_looked_up_at_crossref(monkeypatch):
+    def fetch(url, params=None):
+        if url.startswith(rl.OPENALEX):
+            return 429, ""  # OpenAlex refuses everything
+        if url == rl.CROSSREF + "/10.1109/CVPR.2016.90":
+            return 200, json.dumps({"message": cr("Deep Residual Learning for Image Recognition", 2016, ["Kaiming He", "Xiangyu Zhang"], "10.1109/CVPR.2016.90")})
+        if url == rl.ARXIV and (params or {}).get("id_list") == "2007.11898":
+            return 200, ATOM
+        return 404, ""
+
+    monkeypatch.setattr(rl, "fetch", fetch)
+    monkeypatch.setattr(rl.time, "sleep", lambda s: None)
+    v = rl.verify_reference({"doi": "10.1109/CVPR.2016.90", "title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
+    assert v["status"] == "verified" and v["by"] == "doi" and v["matched_doi"] == "10.1109/cvpr.2016.90"
+    r = rl.lookup_reference("10.1109/CVPR.2016.90")
+    assert r["found"] and r["source"] == "Crossref" and r["authors"][0] == "Kaiming He" and r["openalex_id"] is None
+    a = rl.lookup_reference("10.48550/arXiv.2007.11898")  # an arXiv DOI goes to arXiv, not Crossref
+    assert a["found"] and a["source"] == "arXiv" and a["title"].startswith("ORB-SLAM3")
+    assert rl.lookup_reference("10.9999/nowhere")["problem"] == "Crossref has no such work"  # OpenAlex did not answer
+
+
+def test_citation_neighbours_without_openalex(monkeypatch):
+    s2 = lambda key, *rows: json.dumps({"data": [{key: {"title": t, "year": y, "citationCount": c, "authors": [{"name": "A B"}], "externalIds": {"DOI": d}}} for t, y, c, d in rows]})
+    state = {"refs": (200, s2("citedPaper", ("Ref One", 2012, 50, "10.1/R1"))), "cites": (200, s2("citingPaper", ("Small", 2020, 3, "10.1/C1"), ("Big", 2019, 900, "10.1/C2")))}
+
+    def fetch(url, params=None):
+        if url == rl.OPENALEX and "filter" in (params or {}):
+            return 429, ""  # the list queries are refused: the free daily credit is spent
+        if url.startswith(rl.OPENALEX):
+            return 200, json.dumps(work("W3", "Deep Residual Learning for Image Recognition", 2016, ["Kaiming He"], "10.1109/cvpr.2016.90", 200000, refs=["W1"]))
+        if url.endswith("/references"):
+            return state["refs"]
+        if url.endswith("/citations"):
+            return state["cites"]
+        if url.startswith(rl.CROSSREF + "/"):
+            return 200, json.dumps({"message": {"reference": [{"article-title": "Deposited Ref", "author": "lecun", "year": "1998", "DOI": "10.1/DEP"}, {"key": "empty"}]}})
+        return 404, ""
+
+    monkeypatch.setattr(rl, "fetch", fetch)
+    monkeypatch.setattr(rl.time, "sleep", lambda s: None)
+    n = rl.citation_neighbours("10.1109/CVPR.2016.90", refs=5, cites=1)
+    assert n["source"] == "Semantic Scholar" and n["references"][0]["title"] == "Ref One"
+    assert [x["title"] for x in n["cited_by"]] == ["Big"] and n["cited_by_total"] == 200000  # the most cited of those listed
+    state["refs"] = (429, "")  # Semantic Scholar refuses the reference list: Crossref's deposited list
+    n = rl.citation_neighbours("10.1109/CVPR.2016.90", refs=5, cites=1)
+    assert n["source"] == "Crossref and Semantic Scholar" and n["references"] == [{"openalex_id": None, "title": "Deposited Ref", "authors": ["lecun"], "year": 1998, "venue": None, "doi": "10.1/dep", "cited_by": None, "url": "https://doi.org/10.1/dep"}]
+    state["cites"] = (429, "")
+    n = rl.citation_neighbours("10.1109/CVPR.2016.90", refs=5, cites=1)
+    assert n["source"] == "Crossref" and n["cited_by"] == [] and "citing papers could not be fetched" in n["notes"][0]
+
+
+def test_outside_services_are_counted(monkeypatch):
+    class Resp:
+        status = 200
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=None):
+        if "semanticscholar" in req.full_url:
+            raise rl.urllib.error.HTTPError(req.full_url, 429, "busy", {}, None)
+        return Resp()
+
+    monkeypatch.setattr(rl.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(rl.time, "sleep", lambda s: None)
+    monkeypatch.setattr(rl, "_stats", {"day": "", "services": {}})
+    rl.fetch(rl.OPENAIRE, {"mainTitle": "x"})
+    rl.fetch(rl.OPENAIRE, {"mainTitle": "x"})  # from the cache
+    assert rl.fetch(rl.S2_MATCH, {"query": "x"})[0] == 429  # tried twice, counted once
+    st = rl.service_stats()["services"]
+    assert st["OpenAIRE"] == {"ok": 1, "cached": 1, "rate_limited": 0, "failed": 0} and st["Semantic Scholar"]["rate_limited"] == 1
+
+
+def test_an_unknown_doi_alone_says_so(fake):
+    v = rl.verify_reference({"doi": "10.9999/dead"})
+    assert v == {"status": "unchecked", "problems": ["the DOI given is unknown to OpenAlex and Crossref"]}

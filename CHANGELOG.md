@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.5 (checker only) — 2026-12-11
+- **Faster title checks.** The order is now Crossref, OpenAIRE, then arXiv. arXiv allows one call every three seconds, so it comes after the two fast indexes and is asked only when they did not verify the paper; it still catches the newest preprints.
+- **A DOI no longer depends on OpenAlex alone.** When OpenAlex does not know a DOI or cannot answer, Crossref is asked (arXiv for an arXiv DOI). A verdict or lookup that came this way names its source.
+- **`citation_neighbours` has a second road.** OpenAlex stays first (it can sort citing papers by citations), but its list queries draw on a small free daily credit; when it refuses, the reference list comes from Semantic Scholar or the list deposited at Crossref, and citing papers from Semantic Scholar, with a note that they are the most cited of the 100 it listed.
+- **`/health` counts each outside service** for the day: answered, served from cache, rate-limited, failed. Counts only.
+- A refused Semantic Scholar call is tried once more a second later.
+
 ## 0.4.4 (checker only) — 2026-12-11
 - **No OpenAlex search at all.** OpenAlex's free search budget is small (100 a day per address, 1,000 with a key), so the last-resort title search moved to two broad indexes with no daily budget and no key: OpenAIRE (7,200 requests an hour), then Semantic Scholar as a second opinion. OpenAlex is asked only for works by DOI or id and their citations, which it does not charge for. The search counter, `OPENALEX_DAILY_SEARCHES` and the budget fields of `/health` are gone.
 - **`not_found` rule.** Said when OpenAIRE answered and showed its whole list under that title (20 works or fewer) with nothing close, or when Semantic Scholar answered that no title is close. If neither could say so, the verdict is `unchecked` with the reason.

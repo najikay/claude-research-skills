@@ -51,7 +51,8 @@ OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()  # optional; D
 OPENAIRE = "https://api.openaire.eu/graph/v2/researchProducts"
 OPENAIRE_PAGE = 20
 OPENAIRE_PAUSE_S = 0.6  # at most 6,000 calls an hour, under OpenAIRE's 7,200
-S2_MATCH = "https://api.semanticscholar.org/graph/v1/paper/search/match"
+S2 = "https://api.semanticscholar.org/graph/v1/paper"
+S2_MATCH = S2 + "/search/match"
 S2_FIELDS = "title,year,authors,externalIds,venue,citationCount,url"
 S2_API_KEY = os.environ.get("S2_API_KEY", "").strip()  # optional
 CACHE_TTL_S = 12 * 3600  # the same famous papers are checked again and again
@@ -60,7 +61,7 @@ _last_arxiv_call = 0.0  # the next free arXiv slot, shared by every thread of th
 _arxiv_lock = threading.Lock()
 NS = {"a": "http://www.w3.org/2005/Atom"}
 PROTOCOL_VERSION = "2025-06-18"
-INFO = {"name": "reference-lookup", "version": "0.4.4"}
+INFO = {"name": "reference-lookup", "version": "0.4.5"}
 INSTRUCTIONS = (
     "Check references against Crossref, arXiv, OpenAIRE, Semantic Scholar and OpenAlex. verify_reference takes one reference "
     "(title, authors, year, doi, arxiv) and returns verified / mismatch / not_found / unchecked "
@@ -79,8 +80,10 @@ def fetch(url: str, params: dict[str, str] | None = None) -> tuple[int, str]:
     """
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
+    service = _service_of(url)
     hit = _cache_get(url)
     if hit is not None:
+        _count(service, "cached")
         return hit
     sent = url
     if OPENALEX_API_KEY and url.startswith(OPENALEX):  # the key goes on the wire, never into the cache key
@@ -96,28 +99,62 @@ def fetch(url: str, params: dict[str, str] | None = None) -> tuple[int, str]:
             _pace_openaire()
         try:
             headers = {"User-Agent": UA, "Accept": "application/json, text/xml"}
-            if S2_API_KEY and url.startswith(S2_MATCH):
+            if S2_API_KEY and url.startswith(S2):
                 headers["x-api-key"] = S2_API_KEY
             req = urllib.request.Request(sent, headers=headers)
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as r:  # noqa: S310 - https to two known hosts
                 out = r.status, r.read().decode("utf-8", errors="replace")
                 _cache_put(url, out)
+                _count(service, "ok")
                 return out
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 _cache_put(url, (404, ""))
+                _count(service, "ok")  # 'no such work' is an answer
+                return 404, ""
             if e.code in (429, 503) and attempt == 1:
+                # Semantic Scholar's shared keyless pool refuses about every other call and names no wait:
+                # one more try a second later usually gets through
+                default = 1.0 if service == "Semantic Scholar" else 5.0
                 try:
-                    delay = float(e.headers.get("Retry-After") or 5)
+                    delay = float(e.headers.get("Retry-After") or default)
                 except ValueError:
-                    delay = 5.0
+                    delay = default
                 if delay <= MAX_RETRY_WAIT_S:  # a short pause is worth it; a long one would hang the chat
                     time.sleep(max(delay, 0.5))
                     continue
+            _count(service, "rate_limited" if e.code == 429 else "failed")
             return e.code, ""
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            _count(service, "failed")
             return 0, str(e)[:160]
     return 0, "retry failed"
+
+
+_stats: dict[str, Any] = {"day": "", "services": {}}
+_stats_lock = threading.Lock()
+
+
+def _service_of(url: str) -> str:
+    for name, prefix in (("Crossref", CROSSREF), ("arXiv", ARXIV), ("OpenAIRE", OPENAIRE), ("Semantic Scholar", S2), ("OpenAlex", OPENALEX)):
+        if url.startswith(prefix):
+            return name
+    return "other"
+
+
+def _count(service: str, what: str) -> None:
+    """Today's (UTC) tally per outside service: ok, cached, rate_limited, failed. Counts only, no content."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with _stats_lock:
+        if _stats["day"] != day:
+            _stats["day"], _stats["services"] = day, {}
+        row = _stats["services"].setdefault(service, {"ok": 0, "cached": 0, "rate_limited": 0, "failed": 0})
+        row[what] += 1
+
+
+def service_stats() -> dict:
+    with _stats_lock:
+        return {"day": _stats["day"], "services": {k: dict(v) for k, v in sorted(_stats["services"].items())}}
 
 
 def _pace_arxiv() -> None:
@@ -441,8 +478,37 @@ def _crossref_query(ref: dict) -> str:
     return " ".join(b for b in bits if b)
 
 
+def fetch_doi(doi: str) -> tuple[int, dict | None, str]:
+    """A work by DOI → (status, OpenAlex-shaped record, service). OpenAlex first (free, and it carries the
+    citation graph); when it does not know the DOI or cannot answer, Crossref, or arXiv for an arXiv DOI.
+    404 means every service that answered does not know it."""
+    path = doi_path(doi)
+    status, body = fetch(f"{OPENALEX}/https://doi.org/{path}", {"select": FIELDS})
+    if status == 200:
+        try:
+            data = json.loads(body)
+            if isinstance(data, dict) and data.get("title"):
+                return 200, data, "OpenAlex"
+        except ValueError:
+            pass
+        status = 0
+    m = re.fullmatch(r"10\.48550/arxiv\.(.+?)(?:v\d+)?", path, flags=re.I)
+    if m:
+        s2, b2 = fetch(ARXIV, {"id_list": urllib.parse.unquote(m.group(1)), "max_results": "1"})
+        recs = parse_arxiv(b2) if s2 == 200 else []
+        second, service = (404 if s2 == 200 and not recs else s2), "arXiv"
+    else:
+        s2, b2 = fetch(f"{CROSSREF}/{path}")
+        recs = (parse_crossref(b2) or []) if s2 == 200 else []
+        second, service = (404 if s2 in (200, 404) and not recs else s2), "Crossref"
+    if recs:
+        return 200, recs[0], service
+    if 404 in (status, second):  # named: the services that answered 'no such work'
+        return 404, None, " and ".join(n for n, st in (("OpenAlex", status), (service, second)) if st == 404)
+    return (status or second), None, f"OpenAlex and {service}"
+
+
 SERVICE = {"doi": "OpenAlex", "arxiv": "arXiv", "crossref-title": "Crossref", "arxiv-title": "arXiv", "openaire-title": "OpenAIRE", "s2-title": "Semantic Scholar"}
-BROAD = ("openaire-title", "s2-title")
 
 
 def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
@@ -457,14 +523,16 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
     if ref.get("title"):
         # Crossref first: free, no daily budget, and it lists DOI-registered works with their original year
         steps.append(("crossref-title", CROSSREF, {"query.bibliographic": _crossref_query(ref), "rows": "10", "select": CROSSREF_SELECT}))
-        # then arXiv by title, for preprints with no Crossref DOI. Skipped when the shared arXiv queue is
-        # long (a chat cannot wait) or the batch budget is short.
-        wait = arxiv_wait_s()
-        if wait <= ARXIV_MAX_QUEUE_S and (budget_s is None or budget_s > ARXIV_PAUSE_S + wait + REQUEST_TIMEOUT_S):
-            steps.append(("arxiv-title", ARXIV, {"search_query": 'ti:"' + re.sub(r'["\\]', " ", str(ref["title"])) + '"', "max_results": "5"}))
-        # the broad indexes, for works with no DOI and no arXiv copy; asked only when nothing was found yet
+        # then OpenAIRE, a broad index that also lists preprints and works with no DOI, and answers fast
         title = " ".join(re.sub(r'["\\]', " ", str(ref["title"])).split())
         steps.append(("openaire-title", OPENAIRE, {"mainTitle": title, "pageSize": str(OPENAIRE_PAGE)}))
+        # then arXiv by title (one call every three seconds, so it comes after the fast ones): the newest
+        # preprints reach it first. Skipped when the shared arXiv queue is long (a chat cannot wait) or
+        # the batch budget is short.
+        wait = arxiv_wait_s()
+        if wait <= ARXIV_MAX_QUEUE_S and (budget_s is None or budget_s > ARXIV_PAUSE_S + wait + REQUEST_TIMEOUT_S):
+            steps.append(("arxiv-title", ARXIV, {"search_query": 'ti:"' + title + '"', "max_results": "5"}))
+        # last, Semantic Scholar as a second opinion when nothing was found and OpenAIRE could not say so
         steps.append(("s2-title", S2_MATCH, {"query": title, "fields": S2_FIELDS}))
     if not steps:
         return {"status": "unchecked", "problems": ["nothing to look up: give a title, a DOI or an arXiv id"]}
@@ -476,25 +544,30 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
     identifier_problem: str | None = None  # a DOI or arXiv id that resolves to some other paper
     identifier_note: str | None = None  # a DOI or arXiv id the service does not know
     for i, (how, url, params) in enumerate(steps):
-        if how in BROAD and best is not None and best["status"] != "mismatch":
-            continue  # the paper was found already; a mismatch may be a look-alike (a review of the book), so ask on
-        if how == "s2-title" and broad_answer:
-            continue  # OpenAIRE showed everything it has under this title; a second opinion adds nothing
+        if how == "s2-title" and ((best is not None and best["status"] != "mismatch") or broad_answer):
+            continue  # found already, or OpenAIRE showed everything it has under this title
         if i:
             time.sleep(PAUSE_S)
         asked.append(how)
-        status, body = fetch(url, params)
+        doi_work, doi_service = None, "OpenAlex"
+        if how == "doi":
+            status, doi_work, doi_service = fetch_doi(str(ref["doi"]))
+            body = ""
+        else:
+            status, body = fetch(url, params)
         if status == 404:
             if how == "s2-title":  # Semantic Scholar's way of saying no title is close
                 answered.add("Semantic Scholar")
                 broad_answer = True
             if how in ("doi", "arxiv"):  # not proof the identifier is wrong (coverage gaps), so a note
-                identifier_note = f"the {'DOI' if how == 'doi' else 'arXiv id'} given is unknown to {'OpenAlex' if how == 'doi' else 'arXiv'}; matched by title instead"
+                identifier_note = f"the {'DOI' if how == 'doi' else 'arXiv id'} given is unknown to {doi_service if how == 'doi' else 'arXiv'}"
             continue  # try the next way
         if status == 0 or status >= 400:
-            failures.append(f"{SERVICE[how]}: {'HTTP ' + str(status) if status else body}")
+            failures.append(f"{doi_service if how == 'doi' else SERVICE[how]}: {'HTTP ' + str(status) if status else body or 'no answer'}")
             continue
-        if how in ("arxiv", "arxiv-title"):
+        if how == "doi":
+            cands = [doi_work] if doi_work else []
+        elif how in ("arxiv", "arxiv-title"):
             cands = parse_arxiv(body)
             if how == "arxiv-title":
                 answered.add("arXiv")
@@ -522,13 +595,6 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
             cands = parsed
             answered.add("Semantic Scholar")
             broad_answer = True
-        else:
-            try:
-                data = json.loads(body)
-            except ValueError:
-                failures.append("OpenAlex: unreadable answer")
-                continue
-            cands = data.get("results") or ([data] if data.get("title") else [])
         if how in ("doi", "arxiv") and cands and ref.get("title") and all(judge(ref, c, how) is None for c in cands):
             other = str(cands[0].get("title") or "?")
             identifier_problem = f"the {'DOI' if how == 'doi' else 'arXiv id'} given points to another paper: \u201c{other}\u201d"
@@ -542,7 +608,7 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
         # absence is evidence only when a broad index answered in full: Crossref lists DOI-registered works
         # and arXiv preprints, so a conference paper with neither can be missing from both
         if not broad_answer:
-            problems = failures or []
+            problems = [*failures, *([identifier_note] if identifier_note else [])]
             if answered:
                 problems = [*problems, f"only {' and '.join(sorted(answered))} could be asked, and had no work with a similar title; that alone is not proof"]
             return {"status": "unchecked", "problems": problems + ([identifier_problem] if identifier_problem else [])}
@@ -550,7 +616,7 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
     if identifier_problem:  # the paper exists, but the identifier in the reference is wrong: never 'verified'
         best = {**best, "status": "mismatch", "problems": [identifier_problem, *best["problems"]]}
     elif identifier_note and best["status"] == "verified":
-        best = {**best, "status": "partial", "notes": [identifier_note, *best["notes"]]}
+        best = {**best, "status": "partial", "notes": [identifier_note + "; matched by title instead", *best["notes"]]}
     return best
 
 
@@ -735,10 +801,20 @@ def lookup_reference(ident: str) -> dict:
     ident = ident.strip()
     if re.search(r"10\.\d{4,9}/\S+", ident):
         doi = re.search(r"(10\.\d{4,9}/\S+)", ident).group(1)
-        status, body = fetch(f"{OPENALEX}/https://doi.org/{doi_path(doi)}", {"select": FIELDS})
-    elif re.fullmatch(r"(?:https://openalex\.org/)?W\d+", ident):
+        status, work, service = fetch_doi(doi)
+        if status == 200 and work:
+            return {"found": True, "ident": ident, **_work_record(work), **({} if service == "OpenAlex" else {"source": service})}
+        if status == 404:
+            return {"found": False, "ident": ident, "problem": f"{service} {'have' if ' and ' in service else 'has'} no such work"}
+        return {"found": False, "ident": ident, "problem": f"{service}: {'HTTP ' + str(status) if status else 'no answer'}"}
+    if re.fullmatch(r"(?:https://openalex\.org/)?W\d+", ident):
         status, body = fetch(f"{OPENALEX}/{ident.rsplit('/', 1)[-1]}", {"select": FIELDS})
-    elif re.search(r"\d{4}\.\d{4,5}", ident):
+        if status == 404:
+            return {"found": False, "ident": ident, "problem": "OpenAlex has no such work"}
+        if status != 200:
+            return {"found": False, "ident": ident, "problem": f"OpenAlex: {'HTTP ' + str(status) if status else body}"}
+        return {"found": True, "ident": ident, **_work_record(json.loads(body))}
+    if re.search(r"\d{4}\.\d{4,5}", ident):
         aid = re.search(r"(\d{4}\.\d{4,5})", ident).group(1)
         status, body = fetch(ARXIV, {"id_list": aid, "max_results": "1"})
         recs = parse_arxiv(body) if status == 200 else []
@@ -746,13 +822,7 @@ def lookup_reference(ident: str) -> dict:
             return {"found": False, "ident": ident, "problem": "arXiv has no such id" if status == 200 else f"arXiv: {body or 'HTTP ' + str(status)}"}
         r = recs[0]
         return {"found": True, "ident": ident, "title": r["title"], "authors": [a["author"]["display_name"] for a in r["authorships"]], "year": r["publication_year"], "venue": "arXiv", "arxiv": r["arxiv"], "doi": (r.get("doi") or "").replace("https://doi.org/", "") or None, "url": r["id"]}
-    else:
-        return {"found": False, "ident": ident, "problem": "give a DOI (10.xxxx/...), an arXiv id (2504.20339) or an OpenAlex id (W...)"}
-    if status == 404:
-        return {"found": False, "ident": ident, "problem": "OpenAlex has no such work"}
-    if status != 200:
-        return {"found": False, "ident": ident, "problem": f"OpenAlex: {'HTTP ' + str(status) if status else body}"}
-    return {"found": True, "ident": ident, **_work_record(json.loads(body))}
+    return {"found": False, "ident": ident, "problem": "give a DOI (10.xxxx/...), an arXiv id (2504.20339) or an OpenAlex id (W...)"}
 
 
 def search_works(query: str, limit: int = 8) -> dict:
@@ -771,27 +841,98 @@ def search_works(query: str, limit: int = 8) -> dict:
     return {"query": query, "source": "OpenAIRE", "results": [_work_record(w) for w in got[0]]}
 
 
-def citation_neighbours(ident: str, refs: int = 10, cites: int = 8) -> dict:
-    base = lookup_reference(ident)
-    if not base.get("found") or not base.get("openalex_id"):
-        return {"ident": ident, "problem": base.get("problem") or "only DOIs and OpenAlex ids have a citation graph here"}
-    wid = base["openalex_id"]
+S2_SAMPLE = 100  # Semantic Scholar cannot sort citing papers, so the most cited are picked from this many
+
+
+def _openalex_neighbours(wid: str, refs: int, cites: int) -> dict | None:
+    """The citation graph from OpenAlex; None when it cannot answer in full. Its list queries draw on a
+    small free daily credit (about 1,000 a day for an address with no key), so there is a second road."""
     status, body = fetch(f"{OPENALEX}/{wid}", {"select": FIELDS})
-    work = json.loads(body) if status == 200 else {}
+    if status != 200:
+        return None
+    work = json.loads(body)
     ref_ids = [str(x).rsplit("/", 1)[-1] for x in (work.get("referenced_works") or [])][: max(0, min(refs, 50))]
     references: list[dict] = []
     if ref_ids:
         time.sleep(PAUSE_S)
         s2, b2 = fetch(OPENALEX, {"filter": "openalex:" + "|".join(ref_ids), "select": FIELDS, "per-page": "50"})
-        if s2 == 200:
-            references = [_work_record(w) for w in json.loads(b2).get("results") or []]
+        if s2 != 200:
+            return None
+        references = [_work_record(w) for w in json.loads(b2).get("results") or []]
     citing: list[dict] = []
     if cites > 0:
         time.sleep(PAUSE_S)
         s3, b3 = fetch(OPENALEX, {"filter": f"cites:{wid}", "sort": "cited_by_count:desc", "select": FIELDS, "per-page": str(max(1, min(cites, 25)))})
-        if s3 == 200:
-            citing = [_work_record(w) for w in json.loads(b3).get("results") or []]
-    return {"paper": base, "references": references, "cited_by": citing, "cited_by_total": work.get("cited_by_count")}
+        if s3 != 200:
+            return None
+        citing = [_work_record(w) for w in json.loads(b3).get("results") or []]
+    return {"references": references, "cited_by": citing, "cited_by_total": work.get("cited_by_count"), "source": "OpenAlex"}
+
+
+def _crossref_references(doi: str, refs: int) -> list[dict] | None:
+    """The reference list the publisher deposited at Crossref; entries carry what was deposited, often less than a full record."""
+    status, body = fetch(f"{CROSSREF}/{doi_path(doi)}")
+    if status != 200:
+        return None
+    try:
+        items = (json.loads(body).get("message") or {}).get("reference") or []
+    except (ValueError, AttributeError):
+        return None
+    out = []
+    for it in items:
+        title = it.get("article-title") or it.get("volume-title") or it.get("unstructured") or ""
+        if not (title or it.get("DOI")):
+            continue
+        d = str(it.get("DOI") or "").lower() or None
+        out.append({"openalex_id": None, "title": " ".join(str(title).split()), "authors": [it["author"]] if it.get("author") else [], "year": year_of(it.get("year")), "venue": it.get("journal-title"), "doi": d, "cited_by": None, "url": f"https://doi.org/{d}" if d else None})
+    return out[: max(0, min(refs, 50))]
+
+
+def _fallback_neighbours(doi: str, refs: int, cites: int) -> dict:
+    """The citation graph without OpenAlex: Semantic Scholar, and Crossref for the reference list when it refuses."""
+    notes: list[str] = []
+    pid = f"{S2}/DOI:{doi_path(doi)}"
+    references: list[dict] | None = None
+    ref_source = None
+    if refs > 0:
+        status, body = fetch(f"{pid}/references", {"fields": S2_FIELDS, "limit": str(max(1, min(refs, 50)))})
+        got = parse_s2(json.dumps({"data": [x.get("citedPaper") or {} for x in json.loads(body).get("data") or []]})) if status == 200 else None
+        if got is not None:
+            references, ref_source = [_work_record(w) for w in got], "Semantic Scholar"
+        else:
+            references = _crossref_references(doi, refs)
+            ref_source = "Crossref" if references is not None else None
+            if references is None:
+                notes.append("the reference list could not be fetched (Semantic Scholar and Crossref did not answer)")
+    citing: list[dict] | None = None
+    if cites > 0:
+        time.sleep(PAUSE_S)
+        status, body = fetch(f"{pid}/citations", {"fields": S2_FIELDS, "limit": str(S2_SAMPLE)})
+        got = parse_s2(json.dumps({"data": [x.get("citingPaper") or {} for x in json.loads(body).get("data") or []]})) if status == 200 else None
+        if got is None:
+            notes.append("the citing papers could not be fetched (Semantic Scholar did not answer); try again in a minute")
+        else:
+            got.sort(key=lambda w: -(w.get("cited_by_count") or 0))
+            citing = [_work_record(w) for w in got[: max(1, min(cites, 25))]]
+            if len(got) >= S2_SAMPLE:
+                notes.append(f"cited_by holds the most cited of {S2_SAMPLE} citing papers Semantic Scholar listed, not of all of them")
+    return {"references": references or [], "cited_by": citing or [], "cited_by_total": None, "source": " and ".join(dict.fromkeys(x for x in (ref_source, "Semantic Scholar" if citing is not None else None) if x)) or None, "notes": notes}
+
+
+def citation_neighbours(ident: str, refs: int = 10, cites: int = 8) -> dict:
+    base = lookup_reference(ident)
+    if not base.get("found"):
+        return {"ident": ident, "problem": base.get("problem")}
+    got = _openalex_neighbours(base["openalex_id"], refs, cites) if base.get("openalex_id") else None
+    if got is None:
+        if not base.get("doi"):
+            return {"ident": ident, "problem": "only DOIs and OpenAlex ids have a citation graph here"}
+        got = _fallback_neighbours(base["doi"], refs, cites)
+        if got["source"] is None:
+            return {"ident": ident, "paper": base, "problem": "; ".join(got["notes"])}
+        if got["cited_by_total"] is None:
+            got["cited_by_total"] = base.get("cited_by")
+    return {"paper": base, **got}
 
 
 # -- MCP over stdio ---------------------------------------------------------------------------------
