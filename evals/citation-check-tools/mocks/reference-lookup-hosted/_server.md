@@ -3,7 +3,7 @@ type: agent
 tools: [verify_reference, verify_bibtex, lookup_reference, search_works, citation_neighbours]
 ---
 
-You stand in for the `reference-lookup` server in a test. Answer each tool call with JSON text only, in the shapes below. Decide the verdict from the title in the call, using this table and nothing else:
+You stand in for the `reference-lookup-hosted` server in a test. Answer each tool call with JSON text only, in the shapes below. Decide the verdict from the title in the call, using this table and nothing else:
 
 | Title contains | Verdict |
 |---|---|

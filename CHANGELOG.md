@@ -1,7 +1,10 @@
 # Changelog
 
+## 0.5.1 — 2026-12-11
+- The hosted checker keeps the name it has in the published version, `reference-lookup-hosted`; 0.5.0 had renamed it.
+
 ## 0.5.0 — 2026-12-11
-- **One reference checker, the hosted one.** The plugin no longer carries a program that runs on your machine: `.mcp.json` names only the hosted checker (`https://research-desk-checker.fly.dev/mcp`), so there is nothing to install and no Python needed, and it works the same in every Claude app. The checker cannot be used offline any more; without it, citation-check falls back to web search or marks references `unchecked`, as before.
+- **One reference checker, the hosted one.** The plugin no longer carries a program that runs on your machine: `.mcp.json` names only the hosted checker (`reference-lookup-hosted`, `https://research-desk-checker.fly.dev/mcp`), so there is nothing to install and no Python needed, and it works the same in every Claude app. The checker cannot be used offline any more; without it, citation-check falls back to web search or marks references `unchecked`, as before.
 - **The checker moved to its own repository**, https://github.com/najikay/research-desk-checker, with its code, tests, hosting notes and changelog.
 - **A better checker behind the same tools** (its changelog has the detail): title searches go to Crossref, OpenAIRE and arXiv, with Semantic Scholar as a second opinion, and no longer to OpenAlex, whose free search budget made calls fail; a DOI OpenAlex cannot answer is looked up at Crossref; `not_found` is said only when a broad index answered in full; a busy service is reported at once and never waited out; the daily ceiling is 6,000 calls.
 - citation-check and the privacy page name the five services the checker asks.
