@@ -9,7 +9,7 @@ state between requests; GET /mcp answers 405. Standard library only, like the ch
 What it keeps: nothing. The log has one line per request with the method, the tool name, the
 status and the time taken; never the reference text and never the caller's address (that is held
 in memory only, for the rate limit). A per-address rate limit protects the two
-public services behind it (OpenAlex, arXiv) from one busy client.
+public services behind it (Crossref, arXiv, OpenAIRE, Semantic Scholar, OpenAlex) from one busy client.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ MAX_BATCH = 10  # JSON-RPC messages per POST; each costs a token
 MAX_BUCKETS = 10_000  # client addresses remembered by the rate limiter
 TIMEOUT_S = 30  # a client that stops sending mid-request is dropped after this
 # Hard ceilings for the whole service, whoever is calling: the host bill is a fixed machine price plus
-# traffic, and OpenAlex and arXiv are shared public services. Past the ceiling the server answers
+# traffic, and the scholarly indexes behind it are shared public services. Past the ceiling the server answers
 # with a plain refusal and does no work. Both are overridable through the environment.
 # Handshakes (initialize, tools/list, ping) do no outside work and arrive in hundreds a minute, one set
 # per Claude session that loads the plugin, so their ceiling is high; tool calls, which do ask the
@@ -183,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
             self.close_connection = True  # a body on a GET is never read: it must not become the next request
         if self.path in ("/health", "/healthz"):
-            self.send_json(200, {"ok": True, "name": checker.INFO["name"], "version": checker.INFO["version"], "tool_calls_today": self.daily.used(), "daily_limit": DAILY_TOOL_CALLS, "openalex_searches_today": checker.openalex_searches_today(), "openalex_search_budget": checker.OPENALEX_DAILY_SEARCHES, "openalex_key": bool(checker.OPENALEX_API_KEY)})
+            self.send_json(200, {"ok": True, "name": checker.INFO["name"], "version": checker.INFO["version"], "tool_calls_today": self.daily.used(), "daily_limit": DAILY_TOOL_CALLS})
         elif self.path in ("/", "/mcp"):
             self.send_json(405 if self.path == "/mcp" else 200, {
                 "name": "Research Desk reference checker",

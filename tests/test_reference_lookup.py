@@ -51,12 +51,33 @@ ATOM = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>
 <author><name>Carlos Campos</name></author><author><name>Richard Elvira</name></author></entry></feed>"""
 
 
+def oaire(*items, total=None):
+    """An OpenAIRE Graph answer: items are (title, year, [authors], doi-or-None)."""
+    results = [{"type": "publication", "mainTitle": t, "publicationDate": f"{y}-01-01", "authors": [{"fullName": a} for a in au], "pids": [{"scheme": "doi", "value": d}] if d else [], "id": "x::1"} for t, y, au, d in items]
+    return json.dumps({"header": {"numFound": len(results) if total is None else total}, "results": results})
+
+
+def only_openaire(*items, total=None):
+    """A fetch where Crossref and arXiv know nothing and OpenAIRE knows these works."""
+
+    def fetch(url, params=None):
+        if url == rl.CROSSREF:
+            return 200, crossref()
+        if url == rl.ARXIV:
+            return 200, "<feed xmlns='http://www.w3.org/2005/Atom'></feed>"
+        if url == rl.OPENAIRE:
+            return 200, oaire(*items, total=total)
+        if url == rl.S2_MATCH:
+            return 404, ""
+        return 404, ""
+
+    return fetch
+
+
 @pytest.fixture(autouse=True)
 def fresh_day(monkeypatch):
-    """Every test starts with an empty cache and a full daily search budget."""
+    """Every test starts with an empty cache."""
     rl._cache.clear()
-    monkeypatch.setattr(rl, "_searches", {"day": "", "used": 0})
-    monkeypatch.setattr(rl, "OPENALEX_DAILY_SEARCHES", 90)
 
 
 @pytest.fixture
@@ -92,6 +113,10 @@ def fake(monkeypatch):
             if "residual" in q:
                 return 200, crossref(cr("Deep Residual Learning for Image Recognition", 2016, ["Kaiming He", "Xiangyu Zhang"], "10.1109/CVPR.2016.90"))
             return 200, crossref()
+        if url == rl.OPENAIRE:
+            return 200, json.dumps({"header": {"numFound": 0}, "results": []})
+        if url == rl.S2_MATCH:
+            return 404, ""
         f = params.get("filter", "")
         if f.startswith("openalex:"):
             return 200, json.dumps({"results": [works[i] for i in f.split(":", 1)[1].split("|") if i in works]})
@@ -193,18 +218,18 @@ def test_helpers():
 
 def test_review_findings_wrong_doi_unicode_robustness(fake, monkeypatch):
     # a DOI that resolves to another paper is a mismatch, even when the title would match by search
-    monkeypatch.setattr(rl, "fetch", lambda url, params=None: (200, json.dumps(work("W9", "Soil bacteria of the Negev", 2010, ["A Soil"]))) if "doi.org" in url else (200, json.dumps({"results": [work("W2", "Attention Is All You Need", 2017, ["Ashish Vaswani"])]})))
+    monkeypatch.setattr(rl, "fetch", lambda url, params=None: (200, json.dumps(work("W9", "Soil bacteria of the Negev", 2010, ["A Soil"]))) if "doi.org" in url else only_openaire(("Attention Is All You Need", 2017, ["Ashish Vaswani"], None))(url, params))
     v = rl.verify_reference({"doi": "10.9999/soil", "title": "Attention Is All You Need", "authors": ["Ashish Vaswani"], "year": 2017})
     assert v["status"] == "mismatch" and "points to another paper" in v["problems"][0] and "Soil" in v["problems"][0]
     # accents, LaTeX accents and non-Latin titles
-    monkeypatch.setattr(rl, "fetch", lambda url, params=None: (200, json.dumps({"results": [work("W5", "Über Müller: eine Studie", 2019, ["Jürgen Müller"])]})))
+    monkeypatch.setattr(rl, "fetch", only_openaire(("Über Müller: eine Studie", 2019, ["Jürgen Müller"], None)))
     v = rl.verify_reference({"title": r"{\"U}ber M{\"u}ller: eine Studie", "authors": [r"M{\"u}ller, J{\"u}rgen"], "year": 2019})
     assert v["status"] == "verified", v
     assert rl.title_similarity("Uber Muller", "Über Müller") == 1.0
-    monkeypatch.setattr(rl, "fetch", lambda url, params=None: (200, json.dumps({"results": [work("W6", "深層学習による自己位置推定", 2020, ["田中 太郎"])]})))
+    monkeypatch.setattr(rl, "fetch", only_openaire(("深層学習による自己位置推定", 2020, ["田中 太郎"], None)))
     assert rl.verify_reference({"title": "深層学習による自己位置推定", "authors": ["田中 太郎"], "year": 2020})["status"] == "verified"
     # partial: year off with title and author agreeing; title-only match
-    monkeypatch.setattr(rl, "fetch", lambda url, params=None: (200, json.dumps({"results": [work("W2", "Attention Is All You Need", 2017, ["Ashish Vaswani"])]})))
+    monkeypatch.setattr(rl, "fetch", only_openaire(("Attention Is All You Need", 2017, ["Ashish Vaswani 0001"], None)))
     assert rl.verify_reference({"title": "Attention Is All You Need", "authors": ["Ashish Vaswani"], "year": 2009})["status"] == "partial"
     assert rl.verify_reference({"title": "Attention Is All You Need"})["status"] == "partial"
     # suffixes and 'van der' names
@@ -269,7 +294,7 @@ def test_the_original_is_picked_over_a_reprint_in_one_search(monkeypatch):
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
     v = rl.verify_reference({"title": "Attention Is All You Need", "authors": ["Ashish Vaswani"], "year": 2017})
     assert v["status"] == "verified" and v["matched_year"] == 2017 and v["by"] == "crossref-title" and v["matched_doi"] == "10.5555/3295222"
-    assert seen == [rl.CROSSREF] and rl.openalex_searches_today() == 0
+    assert seen == [rl.CROSSREF]
 
 
 def test_arxiv_by_title_is_the_last_resort(fake):
@@ -301,14 +326,14 @@ def test_a_tight_budget_skips_the_arxiv_title_search(monkeypatch):
 
     def fetch(url, params=None):
         seen.append(url)
-        return 200, json.dumps({"results": []})
+        return only_openaire()(url, params)
 
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
     rl.verify_reference({"title": "Nothing Here", "year": 2020}, budget_s=5)
-    assert seen == [rl.CROSSREF, rl.OPENALEX]  # no arXiv title search on a tight budget
+    assert seen == [rl.CROSSREF, rl.OPENAIRE]  # no arXiv title search on a tight budget
     rl.verify_reference({"title": "Nothing Here", "year": 2020})
-    assert seen[2:] == [rl.CROSSREF, rl.ARXIV, rl.OPENALEX]
+    assert seen[2:] == [rl.CROSSREF, rl.ARXIV, rl.OPENAIRE]
 
 
 def test_arxiv_pacing_spreads_concurrent_callers(monkeypatch):
@@ -384,34 +409,66 @@ def test_answers_are_cached_and_the_key_never_enters_the_cache(monkeypatch):
     assert all("k123" not in k for k in rl._cache)  # but not in the cache
 
 
-def test_the_daily_search_budget_is_kept(monkeypatch):
+def test_not_found_needs_a_broad_index_that_answered_in_full(monkeypatch):
     seen = []
+    state = {"openaire": (200, oaire()), "s2": (404, "")}
 
     def fetch(url, params=None):
         seen.append(url)
-        return 200, (crossref() if url == rl.CROSSREF else json.dumps({"results": []}))
+        if url == rl.OPENAIRE:
+            return state["openaire"]
+        if url == rl.S2_MATCH:
+            return state["s2"]
+        return only_openaire()(url, params)
 
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
-    monkeypatch.setattr(rl, "OPENALEX_DAILY_SEARCHES", 1)
-    monkeypatch.setattr(rl, "arxiv_wait_s", lambda: 99.0)  # arXiv busy: no title search there either
-    assert rl.verify_reference({"title": "First"})["status"] == "not_found"
-    v = rl.verify_reference({"title": "Second"})
-    assert v["status"] == "unchecked" and "free search budget" in v["problems"][0]  # never a false 'not found'
-    assert rl.search_works("anything")["problem"].startswith("OpenAlex: today's free search budget")
-    assert seen.count(rl.OPENALEX) == 1 and rl.openalex_searches_today() == 1
-    assert "not proof" in v["problems"][1]  # Crossref had nothing, but Crossref alone cannot say 'not found'
-    # DOI lookups are free and never touch the budget
-    rl.verify_reference({"doi": "10.1/x"})
-    assert seen[-1].startswith(rl.OPENALEX + "/https://doi.org/")
+    monkeypatch.setattr(rl, "arxiv_wait_s", lambda: 99.0)  # arXiv busy: no title search there
+    # OpenAIRE answers with an empty list: that is 'not found', and Semantic Scholar is not asked
+    assert rl.verify_reference({"title": "A Made Up Paper"})["status"] == "not_found"
+    assert seen == [rl.CROSSREF, rl.OPENAIRE] and not any(u.startswith(rl.OPENALEX) for u in seen)  # never an OpenAlex search
+    # OpenAIRE is down and Semantic Scholar is rate-limited: unchecked, never a false 'not found'
+    state.update(openaire=(503, ""), s2=(429, ""))
+    v = rl.verify_reference({"title": "A Made Up Paper"})
+    assert v["status"] == "unchecked" and "OpenAIRE: HTTP 503" in v["problems"] and "Semantic Scholar: HTTP 429" in v["problems"]
+    assert "not proof" in v["problems"][-1]  # Crossref had nothing, but Crossref alone cannot say 'not found'
+    # OpenAIRE is down, Semantic Scholar says no title is close: not found
+    state.update(s2=(404, ""))
+    assert rl.verify_reference({"title": "A Made Up Paper"})["status"] == "not_found"
+    # OpenAIRE lists more works than one page and none shown is close: its answer alone is not proof
+    many = oaire(("Soil bacteria of the Negev", 2010, ["A Soil"], None), total=500)
+    state.update(openaire=(200, many), s2=(429, ""))
+    assert rl.verify_reference({"title": "A Made Up Paper"})["status"] == "unchecked"
+    state.update(s2=(404, ""))
+    assert rl.verify_reference({"title": "A Made Up Paper"})["status"] == "not_found"
+    # Semantic Scholar finds what the others missed
+    state.update(s2=(200, json.dumps({"data": [{"title": "A Made Up Paper", "year": 2019, "authors": [{"name": "Ada Lovelace"}], "externalIds": {"DOI": "10.1/S2"}, "url": "https://www.semanticscholar.org/paper/1"}]})))
+    v = rl.verify_reference({"title": "A Made Up Paper", "authors": ["Ada Lovelace"], "year": 2019})
+    assert v["status"] == "verified" and v["by"] == "s2-title" and v["matched_doi"] == "10.1/s2"
 
 
-def test_crossref_records_are_read_and_a_found_paper_costs_no_openalex_search(fake):
+def test_openaire_records_and_search_fallback(monkeypatch):
+    recs, total = rl.parse_openaire(json.dumps({"header": {"numFound": 7}, "results": [
+        {"type": "publication", "mainTitle": "A <i>Tagged</i> Title", "publicationDate": "2016-06-01", "authors": [{"fullName": "Jian Sun 0001"}], "pids": [{"scheme": "doi", "value": "10.48550/arXiv.1"}, {"scheme": "doi", "value": "10.1109/X"}], "container": {"name": "CVPR"}, "indicators": {"citationImpact": {"citationCount": 12.0}}},
+        {"type": "software", "mainTitle": "a-tagged-title software on GitHub"},
+    ]}))
+    assert total == 7 and len(recs) == 1 and recs[0]["title"] == "A Tagged Title" and recs[0]["publication_year"] == 2016
+    assert recs[0]["authorships"][0]["author"]["display_name"] == "Jian Sun" and recs[0]["doi"] == "https://doi.org/10.1109/x" and recs[0]["cited_by_count"] == 12
+    assert rl.parse_openaire("<html>") is None and rl.parse_s2("<html>") is None
+    # search_works: Crossref has nothing, OpenAIRE does
+    monkeypatch.setattr(rl, "fetch", only_openaire(("A Workshop Paper", 2021, ["Ada Lovelace"], None)))
+    s = rl.search_works("workshop paper")
+    assert s["source"] == "OpenAIRE" and s["results"][0]["title"] == "A Workshop Paper" and s["results"][0]["year"] == 2021
+    monkeypatch.setattr(rl, "fetch", lambda url, params=None: (503, ""))
+    assert rl.search_works("anything")["problem"] == "Crossref: HTTP 503; OpenAIRE: HTTP 503"
+
+
+def test_crossref_records_are_read_and_a_found_paper_needs_one_call(fake):
     recs = rl.parse_crossref(crossref(cr("A <i>Tagged</i> Title", 2020, ["Ada Lovelace"], "10.1/ABC"), {"type": "peer-review", "title": ["Review of X"]}, {"type": "journal-article", "title": []}))
     assert len(recs) == 1 and recs[0]["title"] == "A Tagged Title" and recs[0]["doi"] == "https://doi.org/10.1/abc"
     assert recs[0]["authorships"][0]["author"]["display_name"] == "Ada Lovelace" and recs[0]["publication_year"] == 2020
     assert rl.parse_crossref("<html>") is None and rl.parse_crossref("{}") is None
     v = rl.verify_reference({"title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
     assert v["status"] == "verified" and v["by"] == "crossref-title" and v["matched_doi"] == "10.1109/cvpr.2016.90"
-    assert [u for u, _ in fake] == [rl.CROSSREF] and rl.openalex_searches_today() == 0
+    assert [u for u, _ in fake] == [rl.CROSSREF]
     assert "He 2016" in fake[0][1]["query.bibliographic"] or "he 2016" in fake[0][1]["query.bibliographic"]

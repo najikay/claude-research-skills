@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4 (checker only) — 2026-12-11
+- **No OpenAlex search at all.** OpenAlex's free search budget is small (100 a day per address, 1,000 with a key), so the last-resort title search moved to two broad indexes with no daily budget and no key: OpenAIRE (7,200 requests an hour), then Semantic Scholar as a second opinion. OpenAlex is asked only for works by DOI or id and their citations, which it does not charge for. The search counter, `OPENALEX_DAILY_SEARCHES` and the budget fields of `/health` are gone.
+- **`not_found` rule.** Said when OpenAIRE answered and showed its whole list under that title (20 works or fewer) with nothing close, or when Semantic Scholar answered that no title is close. If neither could say so, the verdict is `unchecked` with the reason.
+- `search_works` asks Crossref, then OpenAIRE.
+
 ## 0.4.3 (checker only) — 2026-12-11
 - **Title searches moved to Crossref.** OpenAlex now charges searches against a small free daily budget and rate-limits anonymous searches under load, which made calls fail or hang. A reference is now looked up by title in Crossref (free, no budget), then arXiv; an OpenAlex search runs only when neither found the paper, and is counted and capped (`OPENALEX_DAILY_SEARCHES`). OpenAlex's free calls (DOI and id lookups, citations) are unchanged.
 - **One search per reference.** The reprint and the original come back in one answer and the year is judged here; the second, year-filtered search is gone. The first author and year go into the Crossref query so the original ranks first.
