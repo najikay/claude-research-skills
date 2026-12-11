@@ -5,7 +5,9 @@ The same checker that runs locally in Claude Code can be served over HTTP so cit
 - Standard library only; one process; nothing stored.
 - `GET /health` for the platform's health check; `GET /` describes the service.
 - A per-address rate limit (60 messages a minute, bursts of 20) protects OpenAlex and arXiv; a client over it gets `429` with `Retry-After`.
-- Two hard ceilings for the whole service, whoever is calling: 120 messages a minute in all (bursts of 60), and 3,000 tool calls per UTC day; past them the server answers `429` with a plain message and does no work. So the bill is the machine price plus a few cents of traffic, whatever happens. Override with `CHECKER_GLOBAL_PER_MINUTE`, `CHECKER_GLOBAL_BURST`, `CHECKER_DAILY_TOOL_CALLS` (`fly secrets set` or `[env]` in fly.toml). `GET /health` shows today's count.
+- Two hard ceilings for the whole service, whoever is calling: 120 messages a minute in all (bursts of 60), and 6,000 tool calls per UTC day; past them the server answers `429` with a plain message and does no work. So the bill is the machine price plus a few cents of traffic, whatever happens. Override with `CHECKER_GLOBAL_PER_MINUTE`, `CHECKER_GLOBAL_BURST`, `CHECKER_DAILY_TOOL_CALLS` (`fly secrets set` or `[env]` in fly.toml). `GET /health` shows today's count.
+- OpenAlex charges searches against a free daily budget (DOI and id lookups are free). Set a free key with `fly secrets set OPENALEX_API_KEY=...` (1,000 searches a day instead of 100 for the server's one address). The checker counts its searches and stops at `OPENALEX_DAILY_SEARCHES` (default 900 with a key, 90 without): past it a search is skipped and the verdict says so (`unchecked`, never a false `not_found`). `GET /health` shows the count.
+- A rate-limited answer that asks for a long wait (OpenAlex under load says 'retry in 39s') is reported at once, never waited out, so a chat never hangs; answers are cached for 12 hours.
 - The log carries the method and tool name, the status and the time; never the reference text.
 
 ## Run it anywhere

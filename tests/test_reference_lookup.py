@@ -33,6 +33,14 @@ ATOM = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>
 <author><name>Carlos Campos</name></author><author><name>Richard Elvira</name></author></entry></feed>"""
 
 
+@pytest.fixture(autouse=True)
+def fresh_day(monkeypatch):
+    """Every test starts with an empty cache and a full daily search budget."""
+    rl._cache.clear()
+    monkeypatch.setattr(rl, "_searches", {"day": "", "used": 0})
+    monkeypatch.setattr(rl, "OPENALEX_DAILY_SEARCHES", 90)
+
+
 @pytest.fixture
 def fake(monkeypatch):
     calls = []
@@ -247,7 +255,7 @@ def test_arxiv_by_title_is_the_last_resort(fake):
     """A paper OpenAlex does not list under its title is still found on arXiv by title."""
     v = rl.verify_reference({"title": "ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial and Multi-Map SLAM", "authors": ["Carlos Campos"], "year": 2020})
     assert v["status"] == "verified" and v["by"] == "arxiv-title" and v["matched_year"] == 2020
-    assert [c[0] for c in fake] == [rl.OPENALEX, rl.OPENALEX, rl.ARXIV]  # title, title+year, then arXiv
+    assert [c[0] for c in fake] == [rl.OPENALEX, rl.ARXIV]  # title, then arXiv (no year search: the title found nothing)
     assert fake[-1][1]["search_query"].startswith('ti:"ORB-SLAM3')
 
 
@@ -277,7 +285,7 @@ def test_a_tight_budget_skips_the_arxiv_title_search(monkeypatch):
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
     rl.verify_reference({"title": "Nothing Here", "year": 2020}, budget_s=5)
-    assert seen == [rl.OPENALEX, rl.OPENALEX]
+    assert seen == [rl.OPENALEX]  # one search; the year search is skipped when the title found nothing
     rl.verify_reference({"title": "Nothing Here", "year": 2020})
     assert seen[-1] == rl.ARXIV
 
@@ -295,3 +303,82 @@ def test_arxiv_pacing_spreads_concurrent_callers(monkeypatch):
     for t in threads:
         t.join()
     assert sorted(slept) == [3.0, 6.0]  # the first goes now; the next two each wait for their own slot
+
+
+def _http_error(code, retry_after):
+    import email.message
+    import urllib.error
+
+    h = email.message.Message()
+    if retry_after is not None:
+        h["Retry-After"] = str(retry_after)
+    return urllib.error.HTTPError("https://api.openalex.org/works", code, "x", h, None)
+
+
+def test_a_long_retry_after_is_reported_at_once_not_waited_out(monkeypatch):
+    """OpenAlex under load answers 429 'retry in 39s': the checker says so instead of hanging the chat."""
+    tries, slept = [], []
+
+    def urlopen(req, timeout=None):
+        tries.append(req.full_url)
+        raise _http_error(429, 39)
+
+    monkeypatch.setattr(rl.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(rl.time, "sleep", lambda s: slept.append(s))
+    assert rl.fetch(rl.OPENALEX, {"search": "x"}) == (429, "")
+    assert len(tries) == 1 and slept == []
+    tries.clear()
+
+    def short(req, timeout=None):
+        tries.append(req.full_url)
+        raise _http_error(503, 1)
+
+    monkeypatch.setattr(rl.urllib.request, "urlopen", short)
+    assert rl.fetch(rl.OPENALEX, {"search": "y"}) == (503, "") and len(tries) == 2  # a 1 s pause is retried once
+
+
+def test_answers_are_cached_and_the_key_never_enters_the_cache(monkeypatch):
+    import io
+
+    sent = []
+
+    class Resp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=None):
+        sent.append(req.full_url)
+        return Resp(b'{"results": []}')
+
+    monkeypatch.setattr(rl.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(rl, "OPENALEX_API_KEY", "k123")
+    assert rl.fetch(rl.OPENALEX, {"search": "same"})[0] == 200
+    assert rl.fetch(rl.OPENALEX, {"search": "same"})[0] == 200
+    assert len(sent) == 1 and "api_key=k123" in sent[0]  # asked once; the key is on the wire
+    assert all("k123" not in k for k in rl._cache)  # but not in the cache
+
+
+def test_the_daily_search_budget_is_kept(monkeypatch):
+    seen = []
+
+    def fetch(url, params=None):
+        seen.append(url)
+        return 200, json.dumps({"results": []})
+
+    monkeypatch.setattr(rl, "fetch", fetch)
+    monkeypatch.setattr(rl.time, "sleep", lambda s: None)
+    monkeypatch.setattr(rl, "OPENALEX_DAILY_SEARCHES", 1)
+    monkeypatch.setattr(rl, "arxiv_wait_s", lambda: 99.0)  # arXiv busy: no title search there either
+    assert rl.verify_reference({"title": "First"})["status"] == "not_found"
+    v = rl.verify_reference({"title": "Second"})
+    assert v["status"] == "unchecked" and "free search budget" in v["problems"][0]  # never a false 'not found'
+    assert rl.search_works("anything")["problem"].startswith("OpenAlex: today's free search budget")
+    assert seen == [rl.OPENALEX] and rl.openalex_searches_today() == 1
+    # DOI lookups are free and never touch the budget
+    rl.verify_reference({"doi": "10.1/x"})
+    assert seen[-1].startswith(rl.OPENALEX + "/https://doi.org/")

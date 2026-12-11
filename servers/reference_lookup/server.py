@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """reference-lookup: an MCP server (stdio) that checks whether references are real.
 
-Standard library only. It asks two public, keyless services: OpenAlex (api.openalex.org) for
-works by DOI or title, and arXiv (export.arxiv.org) for arXiv ids. What leaves the machine is the
+Standard library only. It asks two public services: OpenAlex (api.openalex.org) for works by
+DOI or title, and arXiv (export.arxiv.org) for arXiv ids. No key is needed; an optional OpenAlex
+API key (environment variable OPENALEX_API_KEY) raises OpenAlex's free daily search budget. What leaves the machine is the
 reference's identifiers and title, or the search words Claude composes for search_works; the two
 services see the request like any web request (address, user agent). Nothing is stored anywhere.
 
@@ -11,8 +12,10 @@ Tools: verify_reference, verify_bibtex, lookup_reference, search_works, citation
 
 from __future__ import annotations
 
+import collections
 import difflib
 import json
+import os
 import re
 import sys
 import threading
@@ -32,11 +35,19 @@ PAUSE_S = 0.25  # polite spacing between OpenAlex calls
 ARXIV_PAUSE_S = 3.0  # arXiv asks for one request every three seconds
 REQUEST_TIMEOUT_S = 10
 BATCH_DEADLINE_S = 150  # verify_bibtex returns what it has by then
+MAX_RETRY_WAIT_S = 2.0  # a 429/503 asking for a longer wait is reported at once, never waited out
+ARXIV_MAX_QUEUE_S = 8.0  # a title search on arXiv is skipped when the shared queue is longer than this
+OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
+# OpenAlex charges searches against a free daily budget (1,000 a day with a free key, 100 without; DOI
+# and id lookups are free). The checker stays inside it: past this count a search is skipped and said so.
+OPENALEX_DAILY_SEARCHES = int(os.environ.get("OPENALEX_DAILY_SEARCHES") or (900 if OPENALEX_API_KEY else 90))
+CACHE_TTL_S = 12 * 3600  # the same famous papers are checked again and again
+CACHE_MAX = 4000
 _last_arxiv_call = 0.0  # the next free arXiv slot, shared by every thread of the HTTP transport
 _arxiv_lock = threading.Lock()
 NS = {"a": "http://www.w3.org/2005/Atom"}
 PROTOCOL_VERSION = "2025-06-18"
-INFO = {"name": "reference-lookup", "version": "0.4.1"}
+INFO = {"name": "reference-lookup", "version": "0.4.3"}
 INSTRUCTIONS = (
     "Check references against OpenAlex and arXiv. verify_reference takes one reference "
     "(title, authors, year, doi, arxiv) and returns verified / mismatch / not_found / unchecked "
@@ -55,21 +66,32 @@ def fetch(url: str, params: dict[str, str] | None = None) -> tuple[int, str]:
     """
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
+    hit = _cache_get(url)
+    if hit is not None:
+        return hit
+    sent = url
+    if OPENALEX_API_KEY and url.startswith(OPENALEX):  # the key goes on the wire, never into the cache key
+        sent = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode({'api_key': OPENALEX_API_KEY})}"
     for attempt in (1, 2):
         if url.startswith(ARXIV):
             _pace_arxiv()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json, text/xml"})
+            req = urllib.request.Request(sent, headers={"User-Agent": UA, "Accept": "application/json, text/xml"})
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as r:  # noqa: S310 - https to two known hosts
-                return r.status, r.read().decode("utf-8", errors="replace")
+                out = r.status, r.read().decode("utf-8", errors="replace")
+                _cache_put(url, out)
+                return out
         except urllib.error.HTTPError as e:
+            if e.code == 404:
+                _cache_put(url, (404, ""))
             if e.code in (429, 503) and attempt == 1:
                 try:
                     delay = float(e.headers.get("Retry-After") or 5)
                 except ValueError:
                     delay = 5.0
-                time.sleep(min(max(delay, 1.0), 30.0))
-                continue
+                if delay <= MAX_RETRY_WAIT_S:  # a short pause is worth it; a long one would hang the chat
+                    time.sleep(max(delay, 0.5))
+                    continue
             return e.code, ""
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             return 0, str(e)[:160]
@@ -86,6 +108,57 @@ def _pace_arxiv() -> None:
     wait = slot - time.monotonic()
     if wait > 0:
         time.sleep(wait)
+
+
+_cache: collections.OrderedDict[str, tuple[float, tuple[int, str]]] = collections.OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def _cache_get(url: str) -> tuple[int, str] | None:
+    with _cache_lock:
+        hit = _cache.get(url)
+        if hit is None:
+            return None
+        if time.monotonic() - hit[0] > CACHE_TTL_S:
+            del _cache[url]
+            return None
+        _cache.move_to_end(url)
+        return hit[1]
+
+
+def _cache_put(url: str, value: tuple[int, str]) -> None:
+    with _cache_lock:
+        _cache[url] = (time.monotonic(), value)
+        _cache.move_to_end(url)
+        while len(_cache) > CACHE_MAX:
+            _cache.popitem(last=False)
+
+
+_searches = {"day": "", "used": 0}
+_searches_lock = threading.Lock()
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def take_openalex_search() -> bool:
+    """Spend one OpenAlex search from today's budget (UTC day); False when it is used up."""
+    with _searches_lock:
+        if _searches["day"] != _today():
+            _searches["day"], _searches["used"] = _today(), 0
+        if _searches["used"] >= OPENALEX_DAILY_SEARCHES:
+            return False
+        _searches["used"] += 1
+        return True
+
+
+def openalex_searches_today() -> int:
+    with _searches_lock:
+        return _searches["used"] if _searches["day"] == _today() else 0
+
+
+BUDGET_NOTE = "OpenAlex: today's free search budget is used (it resets at midnight UTC)"
 
 
 def arxiv_wait_s() -> float:
@@ -247,8 +320,10 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
         year = year_of(ref.get("year"))
         if year:  # a reprint can push the original out of the top ten (OpenAlex lists a 2025 'Attention Is All You Need'); ask for the year too
             steps.append(("title+year", OPENALEX, {"search": str(ref["title"]), "filter": f"publication_year:{year}", "select": FIELDS, "per-page": "5"}))
-        # last, arXiv by title: it keeps the original record of a preprint that OpenAlex has merged into a reprint
-        if budget_s is None or budget_s > ARXIV_PAUSE_S + arxiv_wait_s() + REQUEST_TIMEOUT_S:
+        # last, arXiv by title: it keeps the original record of a preprint that OpenAlex has merged into a reprint.
+        # Skipped when the shared arXiv queue is long (a chat cannot wait) or the batch budget is short.
+        wait = arxiv_wait_s()
+        if wait <= ARXIV_MAX_QUEUE_S and (budget_s is None or budget_s > ARXIV_PAUSE_S + wait + REQUEST_TIMEOUT_S):
             steps.append(("arxiv-title", ARXIV, {"search_query": 'ti:"' + re.sub(r'["\\]', " ", str(ref["title"])) + '"', "max_results": "5"}))
     if not steps:
         return {"status": "unchecked", "problems": ["nothing to look up: give a title, a DOI or an arXiv id"]}
@@ -258,6 +333,13 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
     identifier_problem: str | None = None  # a DOI or arXiv id that resolves to some other paper
     identifier_note: str | None = None  # a DOI or arXiv id the service does not know
     for i, (how, url, params) in enumerate(steps):
+        if how == "title+year" and (best is None or not searched):
+            # the year search only helps when the title search found the paper under another year (a reprint);
+            # for a title nobody has, it would spend a second search for nothing
+            continue
+        if how in ("title", "title+year") and not take_openalex_search():
+            failures.append(BUDGET_NOTE)
+            continue
         if i:
             time.sleep(PAUSE_S)
         status, body = fetch(url, params)
@@ -501,6 +583,8 @@ def lookup_reference(ident: str) -> dict:
 
 
 def search_works(query: str, limit: int = 8) -> dict:
+    if not take_openalex_search():
+        return {"query": query, "results": [], "problem": BUDGET_NOTE}
     status, body = fetch(OPENALEX, {"search": query, "select": FIELDS, "per-page": str(max(1, min(limit, 25)))})
     if status != 200:
         return {"query": query, "results": [], "problem": f"OpenAlex: {'HTTP ' + str(status) if status else body}"}
