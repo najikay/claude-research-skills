@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """reference-lookup: an MCP server (stdio) that checks whether references are real.
 
-Standard library only. It asks two public services: OpenAlex (api.openalex.org) for works by
-DOI or title, and arXiv (export.arxiv.org) for arXiv ids. No key is needed; an optional OpenAlex
-API key (environment variable OPENALEX_API_KEY) raises OpenAlex's free daily search budget. What leaves the machine is the
+Standard library only. It asks three public, free services, none needing an account: Crossref
+(api.crossref.org) for searches by title, OpenAlex (api.openalex.org) for works by DOI or id and
+their citations, and arXiv (export.arxiv.org) for arXiv ids and preprint titles. OpenAlex charges
+searches against a small free daily budget, so an OpenAlex search is only a last resort, counted and
+capped; its DOI and id lookups are free. What leaves the machine is the
 reference's identifiers and title, or the search words Claude composes for search_works; the two
 services see the request like any web request (address, user agent). Nothing is stored anywhere.
 
@@ -28,6 +30,10 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 OPENALEX = "https://api.openalex.org/works"
+CROSSREF = "https://api.crossref.org/works"
+CROSSREF_SELECT = "DOI,title,author,issued,container-title,is-referenced-by-count,URL,type"
+CROSSREF_MAILTO = os.environ.get("CROSSREF_MAILTO", "").strip()  # optional: Crossref's 'polite' pool
+CROSSREF_PAUSE_S = 0.25  # at most four Crossref calls a second, shared by every thread
 ARXIV = "https://export.arxiv.org/api/query"
 UA = "research-desk-reference-lookup/0.2 (Claude plugin; +https://github.com/najikay/claude-research-skills)"
 FIELDS = "id,title,doi,publication_year,cited_by_count,authorships,primary_location,referenced_works"
@@ -49,7 +55,7 @@ NS = {"a": "http://www.w3.org/2005/Atom"}
 PROTOCOL_VERSION = "2025-06-18"
 INFO = {"name": "reference-lookup", "version": "0.4.3"}
 INSTRUCTIONS = (
-    "Check references against OpenAlex and arXiv. verify_reference takes one reference "
+    "Check references against Crossref, OpenAlex and arXiv. verify_reference takes one reference "
     "(title, authors, year, doi, arxiv) and returns verified / mismatch / not_found / unchecked "
     "with the reasons; verify_bibtex does the same for a whole .bib text. lookup_reference turns "
     "a DOI, arXiv id or OpenAlex id into clean metadata; search_works finds candidate papers by "
@@ -72,9 +78,13 @@ def fetch(url: str, params: dict[str, str] | None = None) -> tuple[int, str]:
     sent = url
     if OPENALEX_API_KEY and url.startswith(OPENALEX):  # the key goes on the wire, never into the cache key
         sent = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode({'api_key': OPENALEX_API_KEY})}"
+    if CROSSREF_MAILTO and url.startswith(CROSSREF):
+        sent = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode({'mailto': CROSSREF_MAILTO})}"
     for attempt in (1, 2):
         if url.startswith(ARXIV):
             _pace_arxiv()
+        elif url.startswith(CROSSREF):
+            _pace_crossref()
         try:
             req = urllib.request.Request(sent, headers={"User-Agent": UA, "Accept": "application/json, text/xml"})
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as r:  # noqa: S310 - https to two known hosts
@@ -159,6 +169,20 @@ def openalex_searches_today() -> int:
 
 
 BUDGET_NOTE = "OpenAlex: today's free search budget is used (it resets at midnight UTC)"
+
+
+_last_crossref_call = 0.0
+_crossref_lock = threading.Lock()
+
+
+def _pace_crossref() -> None:
+    global _last_crossref_call
+    with _crossref_lock:
+        slot = max(time.monotonic(), _last_crossref_call + CROSSREF_PAUSE_S)
+        _last_crossref_call = slot
+    wait = slot - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
 
 
 def arxiv_wait_s() -> float:
@@ -266,6 +290,47 @@ def parse_arxiv(xml: str) -> list[dict]:
     return out
 
 
+SKIP_CROSSREF_TYPES = {"peer-review", "component", "grant"}
+
+
+def parse_crossref(body: str) -> list[dict] | None:
+    """Crossref /works answer → OpenAlex-shaped records; None when the answer is unreadable."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    msg = data.get("message") if isinstance(data, dict) else None
+    if not isinstance(msg, dict):
+        return None
+    items = msg.get("items") if "items" in msg else [msg]
+    out = []
+    for it in items or []:
+        if not isinstance(it, dict) or it.get("type") in SKIP_CROSSREF_TYPES:
+            continue
+        title = re.sub(r"<[^>]+>", "", " ".join(((it.get("title") or [""])[0] or "").split()))
+        if not title:
+            continue
+        parts = ((it.get("issued") or {}).get("date-parts") or [[None]])[0] or [None]
+        names = []
+        for a in it.get("author") or []:
+            n = " ".join(x for x in (a.get("given"), a.get("family")) if x) or a.get("name") or ""
+            if n:
+                names.append(n)
+        doi = str(it.get("DOI") or "").lower()
+        out.append(
+            {
+                "id": f"https://doi.org/{doi}" if doi else it.get("URL"),
+                "title": title,
+                "publication_year": parts[0] if isinstance(parts[0], int) else None,
+                "authorships": [{"author": {"display_name": n}} for n in names],
+                "doi": f"https://doi.org/{doi}" if doi else None,
+                "cited_by_count": it.get("is-referenced-by-count") or 0,
+                "primary_location": {"landing_page_url": it.get("URL"), "source": {"display_name": (it.get("container-title") or [None])[0]}},
+            }
+        )
+    return out
+
+
 def judge(ref: dict, work: dict, how: str) -> dict | None:
     """Compare a reference with one record; None when the titles are unrelated."""
     score = title_similarity(str(ref.get("title") or ""), str(work.get("title") or ""))
@@ -307,8 +372,23 @@ def _rank(v: dict) -> tuple[int, int, float]:
 STATUS_ORDER = {"verified": 3, "partial": 2, "mismatch": 1}
 
 
+def _crossref_query(ref: dict) -> str:
+    """Title plus first author's family name and year: Crossref ranks the original over reprints with them."""
+    bits = [str(ref.get("title") or "")]
+    first = (author_list(ref.get("authors")) or [""])[0]
+    if first:
+        bits.append(surname(first))
+    if year_of(ref.get("year")):
+        bits.append(str(year_of(ref.get("year"))))
+    return " ".join(b for b in bits if b)
+
+
+SERVICE = {"doi": "OpenAlex", "arxiv": "arXiv", "crossref-title": "Crossref", "arxiv-title": "arXiv", "title": "OpenAlex"}
+
+
 def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
-    """Look one reference up: by DOI, then arXiv id, then title; every candidate is judged."""
+    """Look one reference up: by DOI, then arXiv id, then title (Crossref, arXiv, and an OpenAlex search
+    only as a capped last resort); every candidate is judged, the year on our side."""
     steps: list[tuple[str, str, dict]] = []
     if ref.get("doi"):
         steps.append(("doi", f"{OPENALEX}/https://doi.org/{doi_path(str(ref['doi']))}", {"select": FIELDS}))
@@ -316,28 +396,26 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
         aid = re.sub(r"v\d+$", "", re.sub(r"^(arxiv:|https?://arxiv\.org/abs/)", "", str(ref["arxiv"]).strip(), flags=re.I))
         steps.append(("arxiv", ARXIV, {"id_list": aid, "max_results": "1"}))
     if ref.get("title"):
-        steps.append(("title", OPENALEX, {"search": str(ref["title"]), "select": FIELDS, "per-page": "10"}))
-        year = year_of(ref.get("year"))
-        if year:  # a reprint can push the original out of the top ten (OpenAlex lists a 2025 'Attention Is All You Need'); ask for the year too
-            steps.append(("title+year", OPENALEX, {"search": str(ref["title"]), "filter": f"publication_year:{year}", "select": FIELDS, "per-page": "5"}))
-        # last, arXiv by title: it keeps the original record of a preprint that OpenAlex has merged into a reprint.
-        # Skipped when the shared arXiv queue is long (a chat cannot wait) or the batch budget is short.
+        # Crossref first: free, no daily budget, and it lists DOI-registered works with their original year
+        steps.append(("crossref-title", CROSSREF, {"query.bibliographic": _crossref_query(ref), "rows": "10", "select": CROSSREF_SELECT}))
+        # then arXiv by title, for preprints with no Crossref DOI. Skipped when the shared arXiv queue is
+        # long (a chat cannot wait) or the batch budget is short.
         wait = arxiv_wait_s()
         if wait <= ARXIV_MAX_QUEUE_S and (budget_s is None or budget_s > ARXIV_PAUSE_S + wait + REQUEST_TIMEOUT_S):
             steps.append(("arxiv-title", ARXIV, {"search_query": 'ti:"' + re.sub(r'["\\]', " ", str(ref["title"])) + '"', "max_results": "5"}))
+        # last resort, OpenAlex's own search (works with no DOI and no arXiv copy); counted against its free budget
+        steps.append(("title", OPENALEX, {"search": str(ref["title"]), "select": FIELDS, "per-page": "10"}))
     if not steps:
         return {"status": "unchecked", "problems": ["nothing to look up: give a title, a DOI or an arXiv id"]}
     best: dict | None = None
     failures: list[str] = []
-    searched = False  # a title search answered (with or without candidates): absence is then evidence
+    answered: set[str] = set()  # title searches that answered (with or without candidates)
     identifier_problem: str | None = None  # a DOI or arXiv id that resolves to some other paper
     identifier_note: str | None = None  # a DOI or arXiv id the service does not know
     for i, (how, url, params) in enumerate(steps):
-        if how == "title+year" and (best is None or not searched):
-            # the year search only helps when the title search found the paper under another year (a reprint);
-            # for a title nobody has, it would spend a second search for nothing
-            continue
-        if how in ("title", "title+year") and not take_openalex_search():
+        if how == "title" and best is not None:
+            continue  # the paper was found elsewhere: an OpenAlex search would add nothing worth its cost
+        if how == "title" and not take_openalex_search():
             failures.append(BUDGET_NOTE)
             continue
         if i:
@@ -348,10 +426,19 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
                 identifier_note = f"the {'DOI' if how == 'doi' else 'arXiv id'} given is unknown to {'OpenAlex' if how == 'doi' else 'arXiv'}; matched by title instead"
             continue  # try the next way
         if status == 0 or status >= 400:
-            failures.append(f"{'arXiv' if how.startswith('arxiv') else 'OpenAlex'}: {'HTTP ' + str(status) if status else body}")
+            failures.append(f"{SERVICE[how]}: {'HTTP ' + str(status) if status else body}")
             continue
         if how in ("arxiv", "arxiv-title"):
             cands = parse_arxiv(body)
+            if how == "arxiv-title":
+                answered.add("arXiv")
+        elif how == "crossref-title":
+            parsed = parse_crossref(body)
+            if parsed is None:
+                failures.append("Crossref: unreadable answer")
+                continue
+            cands = parsed
+            answered.add("Crossref")
         else:
             try:
                 data = json.loads(body)
@@ -359,7 +446,8 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
                 failures.append("OpenAlex: unreadable answer")
                 continue
             cands = data.get("results") or ([data] if data.get("title") else [])
-            searched = searched or how.startswith("title")
+            if how == "title":
+                answered.add("OpenAlex")
         if how in ("doi", "arxiv") and cands and ref.get("title") and all(judge(ref, c, how) is None for c in cands):
             other = str(cands[0].get("title") or "?")
             identifier_problem = f"the {'DOI' if how == 'doi' else 'arXiv id'} given points to another paper: \u201c{other}\u201d"
@@ -370,9 +458,13 @@ def verify_reference(ref: dict, budget_s: float | None = None) -> dict:
         if best is not None and best["status"] == "verified":
             break
     if best is None:
-        if failures and not searched:
-            return {"status": "unchecked", "problems": failures + ([identifier_problem] if identifier_problem else [])}
-        # OpenAlex answered the title search and had nothing: that is a finding, even if a later step failed
+        # absence is evidence only when the broad index (OpenAlex) answered: Crossref lists DOI-registered
+        # works and arXiv preprints, so a conference paper with neither can be missing from both
+        if "OpenAlex" not in answered:
+            problems = failures or []
+            if answered:
+                problems = [*problems, f"only {' and '.join(sorted(answered))} could be asked, and had no work with a similar title; that alone is not proof"]
+            return {"status": "unchecked", "problems": problems + ([identifier_problem] if identifier_problem else [])}
         return {"status": "not_found", "by": ", then ".join(h for h, _, _ in steps), "problems": ([identifier_problem] if identifier_problem else []) + ["no work with a similar title was found"], "notes": [f"could not also ask {f}" for f in failures]}
     if identifier_problem:  # the paper exists, but the identifier in the reference is wrong: never 'verified'
         best = {**best, "status": "mismatch", "problems": [identifier_problem, *best["problems"]]}
@@ -547,7 +639,7 @@ def verify_bibtex(text: str, limit: int = 60) -> dict:
 def _work_record(w: dict) -> dict:
     loc = w.get("primary_location") or {}
     return {
-        "openalex_id": str(w.get("id") or "").rsplit("/", 1)[-1],
+        "openalex_id": str(w.get("id") or "").rsplit("/", 1)[-1] if "openalex.org" in str(w.get("id") or "") else None,
         "title": w.get("title") or "",
         "authors": [((a.get("author") or {}).get("display_name") or "") for a in (w.get("authorships") or [])],
         "year": w.get("publication_year"),
@@ -583,8 +675,13 @@ def lookup_reference(ident: str) -> dict:
 
 
 def search_works(query: str, limit: int = 8) -> dict:
+    n = max(1, min(limit, 25))
+    status, body = fetch(CROSSREF, {"query.bibliographic": query, "rows": str(n), "select": CROSSREF_SELECT})
+    found = parse_crossref(body) if status == 200 else None
+    if found:  # Crossref is free and has no daily budget; OpenAlex's search is kept for when it has nothing
+        return {"query": query, "source": "Crossref", "results": [_work_record(w) for w in found]}
     if not take_openalex_search():
-        return {"query": query, "results": [], "problem": BUDGET_NOTE}
+        return {"query": query, "results": [], "problem": BUDGET_NOTE if found is not None else f"Crossref: {'HTTP ' + str(status) if status else body}; {BUDGET_NOTE}"}
     status, body = fetch(OPENALEX, {"search": query, "select": FIELDS, "per-page": str(max(1, min(limit, 25)))})
     if status != 200:
         return {"query": query, "results": [], "problem": f"OpenAlex: {'HTTP ' + str(status) if status else body}"}
@@ -638,7 +735,7 @@ TOOLS = [
     ),
     _tool("verify_bibtex", "Verify a BibTeX file", "Check every entry of a BibTeX text (up to 60) and return a verdict per citekey plus counts.", {"bibtex": {"type": "string"}}, ["bibtex"]),
     _tool("lookup_reference", "Look up a paper", "Clean metadata (title, authors, year, venue, DOI) for a DOI, arXiv id or OpenAlex id.", {"ident": {"type": "string"}}, ["ident"]),
-    _tool("search_works", "Search papers by title words", "Find candidate papers by words in the title (OpenAlex). Use to resolve a vague reference before verifying it.", {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 25}}, ["query"]),
+    _tool("search_works", "Search papers by title words", "Find candidate papers by words in the title (Crossref, then OpenAlex). Use to resolve a vague reference before verifying it.", {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 25}}, ["query"]),
     _tool("citation_neighbours", "Citation neighbours", "What a paper cites (its first references) and the most-cited papers citing it, for a DOI or OpenAlex id.", {"ident": {"type": "string"}, "refs": {"type": "integer", "minimum": 0, "maximum": 50}, "cites": {"type": "integer", "minimum": 0, "maximum": 25}}, ["ident"]),
 ]
 

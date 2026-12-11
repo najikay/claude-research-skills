@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/najikay/claude-research-skills/actions/workflows/tests.yml/badge.svg)](https://github.com/najikay/claude-research-skills/actions/workflows/tests.yml)
 
-**Research work you can stand behind.** Seven skills for the things a student or researcher does every week: check that references are real, take faithful notes on a paper, compare papers, draft related work from your own sources, get your draft reviewed before a referee does, decide between options, and get a second opinion. Plus a small reference checker that looks papers up in OpenAlex and arXiv.
+**Research work you can stand behind.** Seven skills for the things a student or researcher does every week: check that references are real, take faithful notes on a paper, compare papers, draft related work from your own sources, get your draft reviewed before a referee does, decide between options, and get a second opinion. Plus a small reference checker that looks papers up in Crossref, OpenAlex and arXiv.
 
 **Try it first:** paste your reference list and type *Are these references real?* Or attach a PDF and type *Make notes on this paper.*
 
@@ -45,10 +45,10 @@ Since 0.4 the checker also runs as a small web service, so references are verifi
 | `verify_reference` | one reference (title, authors, year, DOI, arXiv id) → `verified` (title, first author, year agree) / `partial` (title agrees; year off or no authors given) / `mismatch` (wrong author or title, or an identifier that points elsewhere) / `not_found` / `unchecked`, with the matched record and the reasons |
 | `verify_bibtex` | the same for every entry of a `.bib` text, with counts |
 | `lookup_reference` | clean metadata for a DOI, arXiv id or OpenAlex id |
-| `search_works` | candidate papers for a few search words (OpenAlex searches titles, abstracts and full text) |
+| `search_works` | candidate papers for a few search words (Crossref; OpenAlex when Crossref has nothing) |
 | `citation_neighbours` | what a paper cites and the most-cited papers citing it |
 
-It asks two public services, no account needed: [OpenAlex](https://openalex.org) (works by DOI or title) and [arXiv](https://arxiv.org) (arXiv ids), one request at a time, with arXiv's one-call-per-three-seconds rule respected. There is no account, key or storage.
+It asks three public services, no account needed: [Crossref](https://www.crossref.org) (searches by title), [OpenAlex](https://openalex.org) (works by DOI or id, citations, and a title search only as a last resort, kept inside its free daily budget) and [arXiv](https://arxiv.org) (arXiv ids and preprint titles), one request at a time, with arXiv's one-call-per-three-seconds rule respected. There is no account, key or storage.
 
 **Data handling** (the full statement is in [Privacy](PRIVACY.md))**.** The server itself never sees your draft; Claude passes it a reference's title, DOI or arXiv id, or a few search words for `search_works`. Those go to `api.openalex.org` and `export.arxiv.org`, which see the request as any web request (your address, the plugin's user agent). Nothing is kept by the plugin. No personal data is read or stored. Author names in a bibliography are public bibliographic data and are sent only to match the paper.
 

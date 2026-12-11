@@ -27,6 +27,24 @@ def work(wid, title, year, authors, doi=None, cited=5, refs=()):
     }
 
 
+def cr(title, year, authors, doi, cited=5):
+    """One Crossref item."""
+    return {
+        "DOI": doi, "title": [title], "issued": {"date-parts": [[year, 1, 1]]}, "type": "journal-article",
+        "author": [{"given": a.rsplit(" ", 1)[0], "family": a.rsplit(" ", 1)[-1]} for a in authors],
+        "container-title": ["J"], "is-referenced-by-count": cited, "URL": f"https://doi.org/{doi}",
+    }
+
+
+def crossref(*items):
+    return json.dumps({"status": "ok", "message": {"items": list(items)}})
+
+
+ATOM_ATTENTION = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>
+<id>http://arxiv.org/abs/1706.03762v7</id><published>2017-06-12T10:00:00Z</published>
+<title>Attention Is All You Need</title>
+<author><name>Ashish Vaswani</name></author><author><name>Noam Shazeer</name></author></entry></feed>"""
+
 ATOM = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>
 <id>http://arxiv.org/abs/2007.11898v2</id><published>2020-07-23T10:00:00Z</published>
 <title>ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial and Multi-Map SLAM</title>
@@ -63,8 +81,17 @@ def fake(monkeypatch):
         if url.endswith("/W3"):
             return 200, json.dumps(works["W3"])
         if url == rl.ARXIV:
+            if 'ti:"Attention Is All You Need"' == params.get("search_query"):
+                return 200, ATOM_ATTENTION
             hit = params.get("id_list") == "2007.11898" or "ORB-SLAM3" in params.get("search_query", "")
             return (200, ATOM) if hit else (200, "<feed xmlns='http://www.w3.org/2005/Atom'></feed>")
+        if url == rl.CROSSREF:  # Crossref has the DOI-registered works: the 2025 reprint, not the 2017 NeurIPS paper
+            q = params.get("query.bibliographic", "").lower()
+            if "attention" in q:
+                return 200, crossref(cr("Attention Is All You Need", 2025, ["Ashish Vaswani", "Noam Shazeer"], "10.65215/2q58a426"), cr("Attention Is All You Need In Speech Separation", 2021, ["Cem Subakan"], "10.1109/icassp.2021.1"))
+            if "residual" in q:
+                return 200, crossref(cr("Deep Residual Learning for Image Recognition", 2016, ["Kaiming He", "Xiangyu Zhang"], "10.1109/CVPR.2016.90"))
+            return 200, crossref()
         f = params.get("filter", "")
         if f.startswith("openalex:"):
             return 200, json.dumps({"results": [works[i] for i in f.split(":", 1)[1].split("|") if i in works]})
@@ -85,6 +112,7 @@ def fake(monkeypatch):
 def test_verify_picks_the_agreeing_record_and_explains_mismatches(fake):
     v = rl.verify_reference({"title": "Attention Is All You Need", "authors": ["Ashish Vaswani"], "year": 2017})
     assert v["status"] == "verified" and v["matched_year"] == 2017 and v["notes"] == []  # not the 2025 repost
+    assert v["by"] == "arxiv-title" and not any(u == rl.OPENALEX for u, _ in fake)  # found without an OpenAlex search
     v = rl.verify_reference({"title": "Deep Residual Learning for Image Recognition", "authors": ["Yann LeCun"], "year": 2009})
     assert v["status"] == "mismatch" and len(v["problems"]) == 2  # wrong first author, then the year counts too
     assert "LeCun" in v["problems"][0] and "2009" in v["problems"][1]
@@ -96,7 +124,7 @@ def test_verify_picks_the_agreeing_record_and_explains_mismatches(fake):
     v = rl.verify_reference({"doi": "https://doi.org/10.1109/CVPR.2016.90", "title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
     assert v["status"] == "verified" and v["by"] == "doi" and v["matched_doi"] == "10.1109/cvpr.2016.90"
     v = rl.verify_reference({"doi": "10.9999/dead", "title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
-    assert v["status"] == "partial" and v["by"] == "title" and "unknown to OpenAlex" in v["notes"][0]  # a dead DOI is a note, not proof
+    assert v["status"] == "partial" and v["by"] == "crossref-title" and "unknown to OpenAlex" in v["notes"][0]  # a dead DOI is a note, not proof
     v = rl.verify_reference({"doi": "10.9999/down"})
     assert v["status"] == "unchecked" and "HTTP 503" in v["problems"][0]
     v = rl.verify_reference({"arxiv": "arXiv:2007.11898v2", "title": "ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual–Inertial, and Multimap SLAM", "authors": ["Carlos Campos"], "year": 2021})
@@ -133,7 +161,8 @@ def test_lookup_search_and_neighbours(fake):
     assert a["found"] and a["venue"] == "arXiv" and a["arxiv"] == "2007.11898v2"
     assert not rl.lookup_reference("hello")["found"]
     s = rl.search_works("attention is all you need", limit=3)
-    assert [x["openalex_id"] for x in s["results"]] == ["W1", "W4", "W2"]
+    assert s["source"] == "Crossref" and [x["doi"] for x in s["results"]] == ["10.65215/2q58a426", "10.1109/icassp.2021.1"]
+    assert s["results"][0]["authors"][0] == "Ashish Vaswani" and s["results"][0]["year"] == 2025 and s["results"][0]["openalex_id"] is None
     n = rl.citation_neighbours("10.1109/CVPR.2016.90", refs=5, cites=3)
     assert n["paper"]["openalex_id"] == "W3" and [x["openalex_id"] for x in n["references"]] == ["W1", "W2"]
     assert n["cited_by"][0]["openalex_id"] == "W4" and n["cited_by_total"] == 200000
@@ -228,34 +257,26 @@ def test_arxiv_doi_and_zero_arguments(fake):
     assert not any("cites:" in (p.get("filter") or "") for _, p in calls)  # cites=0 means no cited-by call
 
 
-def test_year_filter_finds_an_original_pushed_out_by_a_reprint(monkeypatch):
-    """OpenAlex's top ten for 'Attention Is All You Need' is led by a 2025 reprint; a search
-    filtered to the reference's year still finds the 2017 paper."""
-    reprint = work("W1", "Attention Is All You Need", 2025, ["Ashish Vaswani"], "10.65215/2q58a426", 26678)
-    original = work("W2", "Attention Is All You Need", 2017, ["Ashish Vaswani", "Noam Shazeer"], None, 100)
+def test_the_original_is_picked_over_a_reprint_in_one_search(monkeypatch):
+    """A reprint and the original come back in the same Crossref answer; the year is judged here, with no second search."""
     seen = []
 
     def fetch(url, params=None):
-        seen.append(params.get("filter"))
-        if params.get("filter") == "publication_year:2017":
-            return 200, json.dumps({"results": [original]})
-        return 200, json.dumps({"results": [reprint]})
+        seen.append(url)
+        return 200, crossref(cr("Attention Is All You Need", 2025, ["Ashish Vaswani"], "10.65215/2q58a426"), cr("Attention Is All You Need", 2017, ["Ashish Vaswani", "Noam Shazeer"], "10.5555/3295222"))
 
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
     v = rl.verify_reference({"title": "Attention Is All You Need", "authors": ["Ashish Vaswani"], "year": 2017})
-    assert v["status"] == "verified" and v["matched_year"] == 2017 and v["by"] == "title+year"
-    assert seen == [None, "publication_year:2017"]
-    # with no year given there is no second search, and the reprint is a partial match
-    v = rl.verify_reference({"title": "Attention Is All You Need", "authors": ["Ashish Vaswani"]})
-    assert v["status"] in ("partial", "verified") and len(seen) == 3
+    assert v["status"] == "verified" and v["matched_year"] == 2017 and v["by"] == "crossref-title" and v["matched_doi"] == "10.5555/3295222"
+    assert seen == [rl.CROSSREF] and rl.openalex_searches_today() == 0
 
 
 def test_arxiv_by_title_is_the_last_resort(fake):
     """A paper OpenAlex does not list under its title is still found on arXiv by title."""
     v = rl.verify_reference({"title": "ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial and Multi-Map SLAM", "authors": ["Carlos Campos"], "year": 2020})
     assert v["status"] == "verified" and v["by"] == "arxiv-title" and v["matched_year"] == 2020
-    assert [c[0] for c in fake] == [rl.OPENALEX, rl.ARXIV]  # title, then arXiv (no year search: the title found nothing)
+    assert [c[0] for c in fake] == [rl.CROSSREF, rl.ARXIV]  # Crossref, then arXiv; never an OpenAlex search
     assert fake[-1][1]["search_query"].startswith('ti:"ORB-SLAM3')
 
 
@@ -265,7 +286,7 @@ def test_an_empty_title_search_is_not_found_even_if_arxiv_fails(monkeypatch):
     def fetch(url, params=None):
         if url == rl.ARXIV:
             return 0, "timed out"
-        return 200, json.dumps({"results": []})
+        return 200, (crossref() if url == rl.CROSSREF else json.dumps({"results": []}))
 
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
@@ -285,9 +306,9 @@ def test_a_tight_budget_skips_the_arxiv_title_search(monkeypatch):
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
     rl.verify_reference({"title": "Nothing Here", "year": 2020}, budget_s=5)
-    assert seen == [rl.OPENALEX]  # one search; the year search is skipped when the title found nothing
+    assert seen == [rl.CROSSREF, rl.OPENALEX]  # no arXiv title search on a tight budget
     rl.verify_reference({"title": "Nothing Here", "year": 2020})
-    assert seen[-1] == rl.ARXIV
+    assert seen[2:] == [rl.CROSSREF, rl.ARXIV, rl.OPENALEX]
 
 
 def test_arxiv_pacing_spreads_concurrent_callers(monkeypatch):
@@ -368,7 +389,7 @@ def test_the_daily_search_budget_is_kept(monkeypatch):
 
     def fetch(url, params=None):
         seen.append(url)
-        return 200, json.dumps({"results": []})
+        return 200, (crossref() if url == rl.CROSSREF else json.dumps({"results": []}))
 
     monkeypatch.setattr(rl, "fetch", fetch)
     monkeypatch.setattr(rl.time, "sleep", lambda s: None)
@@ -378,7 +399,19 @@ def test_the_daily_search_budget_is_kept(monkeypatch):
     v = rl.verify_reference({"title": "Second"})
     assert v["status"] == "unchecked" and "free search budget" in v["problems"][0]  # never a false 'not found'
     assert rl.search_works("anything")["problem"].startswith("OpenAlex: today's free search budget")
-    assert seen == [rl.OPENALEX] and rl.openalex_searches_today() == 1
+    assert seen.count(rl.OPENALEX) == 1 and rl.openalex_searches_today() == 1
+    assert "not proof" in v["problems"][1]  # Crossref had nothing, but Crossref alone cannot say 'not found'
     # DOI lookups are free and never touch the budget
     rl.verify_reference({"doi": "10.1/x"})
     assert seen[-1].startswith(rl.OPENALEX + "/https://doi.org/")
+
+
+def test_crossref_records_are_read_and_a_found_paper_costs_no_openalex_search(fake):
+    recs = rl.parse_crossref(crossref(cr("A <i>Tagged</i> Title", 2020, ["Ada Lovelace"], "10.1/ABC"), {"type": "peer-review", "title": ["Review of X"]}, {"type": "journal-article", "title": []}))
+    assert len(recs) == 1 and recs[0]["title"] == "A Tagged Title" and recs[0]["doi"] == "https://doi.org/10.1/abc"
+    assert recs[0]["authorships"][0]["author"]["display_name"] == "Ada Lovelace" and recs[0]["publication_year"] == 2020
+    assert rl.parse_crossref("<html>") is None and rl.parse_crossref("{}") is None
+    v = rl.verify_reference({"title": "Deep Residual Learning for Image Recognition", "authors": ["Kaiming He"], "year": 2016})
+    assert v["status"] == "verified" and v["by"] == "crossref-title" and v["matched_doi"] == "10.1109/cvpr.2016.90"
+    assert [u for u, _ in fake] == [rl.CROSSREF] and rl.openalex_searches_today() == 0
+    assert "He 2016" in fake[0][1]["query.bibliographic"] or "he 2016" in fake[0][1]["query.bibliographic"]

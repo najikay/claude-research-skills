@@ -1,10 +1,11 @@
 # Changelog
 
 ## 0.4.3 (checker only) — 2026-12-11
-- **The checker no longer hangs when OpenAlex is busy.** A rate-limited answer that asks for a long wait (OpenAlex now says "retry in 39s" to anonymous searches under load) is reported at once as `unchecked`, instead of being waited out; only a pause of 2 s or less is retried.
-- **It stays inside OpenAlex's free tier.** OpenAlex now charges searches against a free daily budget (DOI and id lookups are free). The checker counts its searches and stops at `OPENALEX_DAILY_SEARCHES` (900 with a free key in `OPENALEX_API_KEY`, 90 without); past it a search is skipped and the verdict says so.
-- **Fewer searches per reference.** The second, year-filtered search runs only when the first found the paper under another year (the reprint case), not for every title nobody has.
-- **Answers are cached** for 12 hours (the key never enters the cache), and arXiv's title search is skipped when its shared queue is longer than 8 s.
+- **Title searches moved to Crossref.** OpenAlex now charges searches against a small free daily budget and rate-limits anonymous searches under load, which made calls fail or hang. A reference is now looked up by title in Crossref (free, no budget), then arXiv; an OpenAlex search runs only when neither found the paper, and is counted and capped (`OPENALEX_DAILY_SEARCHES`). OpenAlex's free calls (DOI and id lookups, citations) are unchanged.
+- **One search per reference.** The reprint and the original come back in one answer and the year is judged here; the second, year-filtered search is gone. The first author and year go into the Crossref query so the original ranks first.
+- **Never a false `not_found`.** "Not found" is said only when OpenAlex's broad index answered; if only Crossref or arXiv could be asked, the verdict is `unchecked` and says why.
+- **No hanging.** A rate-limited answer that asks for a long wait is reported at once; only a pause of 2 s or less is retried. arXiv's title search is skipped when its shared queue is longer than 8 s.
+- **Answers are cached** for 12 hours. `search_works` asks Crossref first.
 - Hosted service: the daily ceiling is 6,000 tool calls (was 3,000); `/health` also shows today's OpenAlex searches.
 
 ## 0.4.2 — 2026-10-13
